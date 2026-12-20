@@ -232,6 +232,8 @@ CREATE TABLE fact_versions (
     src_origin,                                 -- 0.15.0, added by the first 0.15.0 writer to an older file
     src_workspace,                              -- 0.44.0 (#201): SHA-256 of the local Git worktree root path,
                                                 -- written only with recall_workspace on
+    src_agent,                                  -- 0.55.0: the Hermes profile (agent_identity) that wrote this
+                                                -- version; NULL for rows written before and for bridge imports
     UNIQUE (fact_id, seq)
 );
 -- 0.15.0

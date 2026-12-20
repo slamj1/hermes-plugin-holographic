@@ -566,6 +566,7 @@ class _Snapshot:
             "rec": head["recorded_on"] if head else _day(s, row["created_at"]),
             "first": first["recorded_on"] if first else _day(s, row["created_at"]),
             "via": (head.get("src_via") or "legacy") if head else "legacy",
+            "agent": _shown((src or {}).get("agent")),
             "chat": _shown((src or {}).get("chat_type")), "by": _shown((src or {}).get("user_name")),
             "conf": [], "recalls": row["retrieval_count"] if row else None,
             "helpful": row["helpful_count"] if row else None, "last": None,
@@ -576,7 +577,8 @@ class _Snapshot:
     def _version(self, v) -> dict:
         out = {"seq": v["seq"], "status": v["status"], "text": None, "from": v["valid_from"], "to": v["valid_to"],
                "to_exact": bool(v["valid_to_exact"]), "rec": v["recorded_on"], "closed": _day(self.s, v["closed_at"]),
-               "origin": v.get("src_origin") or None, "via": v.get("src_via") or None}
+               "origin": v.get("src_origin") or None, "via": v.get("src_via") or None,
+               "agent": v.get("src_agent") or None}
         if v["status"] != "corrected":  # a corrected version never held: never shown as the past
             if _screen(v["content"]):
                 out["hidden"] = True

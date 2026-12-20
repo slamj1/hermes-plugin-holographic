@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.55.0 — unreleased
+
+Who wrote a version, for a store several agents share. No default change; additive schema column.
+
+### Added
+- **`fact_versions.src_agent` (the Hermes profile that wrote the version).** Filled from the runtime's
+  `agent_identity` (the active profile name, e.g. `hermes-blue3-team`) in `_source()` — never from a tool argument, so a
+  prompt-injected call cannot name another agent. Every version row keeps its own writer, so a fact written by one
+  profile and later changed by another shows both. Rows written before this release, rows written by an older plugin
+  copy, legacy-migrated versions and bridge imports (`via: bridge`) carry NULL: the column is provenance, not proof of
+  absence. Additive `ALTER TABLE` in `_migrate`, guarded like `src_origin` / `src_workspace`; an older reader keeps
+  working and an older writer leaves the column NULL on its new rows.
+- **Shown where it prevents confusion**: `history`, `list`, `export` and `search` print the profile in the source line;
+  the recall suffix adds `written by <profile>` only when the source agent differs from the current profile
+  (`recall_source: short`); the memory map gives `agent` per fact and per version.
+- Tests: `tests/test_holographic_src_agent.py` — stamped writer, a change stamped with the new writer, an older file
+  getting the column with NULL history, the recall suffix shown for another profile only (and screen-guarded), the
+  memory map, and a tool argument that names another agent being ignored.
+
 ## 0.54.4 — 2026-12-18
 
 The credential screen after the Codex reviews of hermes-dreaming#82 and holographic-memory#39 and #40, with three

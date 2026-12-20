@@ -290,6 +290,9 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
                 self._conn.execute("ALTER TABLE fact_versions ADD COLUMN src_origin TEXT")
             if "src_workspace" not in version_columns:
                 self._conn.execute("ALTER TABLE fact_versions ADD COLUMN src_workspace TEXT")
+            if "src_agent" not in version_columns:
+                # 0.55.0: the Hermes profile that wrote the version; rows written before carry none (NULL)
+                self._conn.execute("ALTER TABLE fact_versions ADD COLUMN src_agent TEXT")
             self._entry.pop("source_columns", None)
             self._conn.execute("DELETE FROM fact_confirmations WHERE fact_id NOT IN (SELECT fact_id FROM fact_versions)")
             if "unhelpful_count" not in {r[1] for r in self._conn.execute("PRAGMA table_info(facts)")}:

@@ -1703,7 +1703,8 @@ def _source_line(src: dict | None) -> str:
     who = src.get("user_name") or ""
     if src.get("user_id"):
         who = f"{who} ({src['user_id']})" if who else src["user_id"]
-    parts = [src.get("via", ""), src.get("origin", ""), " ".join(p for p in (where, chat) if p), who,
+    parts = [src.get("via", ""), src.get("agent", ""), src.get("origin", ""),
+             " ".join(p for p in (where, chat) if p), who,
              f"session {src['session_id']}" if src.get("session_id") else "",
              f"recorded {src['recorded_on']}" if src.get("recorded_on") else ""]
     return " · ".join(p for p in parts if p)
@@ -2591,7 +2592,8 @@ class HolographicMemoryProvider(MemoryProvider):
     def _source(self, via: str, author: dict | None = None, origin: str | None = None) -> dict:
         """Where a version is written: "while answering this person in this chat". The turn's author when the
         platform names one; the user Hermes named at start only in a conversation that has never had authors (a DM,
-        the CLI), so an anonymous turn in a shared chat is nobody rather than the wrong person."""
+        the CLI), so an anonymous turn in a shared chat is nobody rather than the wrong person. The agent is the
+        Hermes profile this provider was initialized for (agent_identity), never a tool argument."""
         who = author if author is not None else self._author
         if who and who.get("id") not in (None, ""):
             user_id, user_name = str(who["id"]), str(who.get("name") or "")
@@ -2602,6 +2604,7 @@ class HolographicMemoryProvider(MemoryProvider):
         return {"via": via, "platform": self._platform, "chat_type": self._ident.get("chat_type", ""),
                 "chat_id": self._ident.get("chat_id", ""), "thread_id": self._ident.get("thread_id", ""),
                 "session_id": self._session_id, "user_id": user_id, "user_name": user_name, "origin": origin or "",
+                "agent": self._profile,
                 **({"workspace": self._workspace} if self._workspace else {})}
 
     @_serialized
@@ -3411,7 +3414,11 @@ class HolographicMemoryProvider(MemoryProvider):
         name = _one_line(src.get("user_name", ""), 40)
         if name and (not _RE_DISPLAY_NAME.fullmatch(name) or _recall_problem(name)):
             name = ""  # the platform lets anyone pick it: only a plain name goes into the prompt
-        parts = [mark or (f"recorded {src['recorded_on']}" if src.get("recorded_on") else ""), name, here]
+        agent = _one_line(src.get("agent", ""), 40)
+        if agent and (not _RE_DISPLAY_NAME.fullmatch(agent) or _recall_problem(agent)):
+            agent = ""  # a profile name is local; the same guard keeps a crafted one out of the prompt
+        written_by = f"written by {agent}" if agent and agent != self._profile else ""
+        parts = [mark or (f"recorded {src['recorded_on']}" if src.get("recorded_on") else ""), name, written_by, here]
         parts = [p for p in parts if p]
         return f" ({' · '.join(parts)})" if parts else ""
 

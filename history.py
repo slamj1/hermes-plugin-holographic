@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS fact_versions (
     src_user_name  TEXT,
     src_origin     TEXT,  -- 0.15.0: said / confirmed / inferred; a file an older version created gets it on migration
     src_workspace  TEXT,
+    src_agent      TEXT,  -- 0.55.0: the Hermes profile that wrote this version (agent_identity); older rows NULL
     UNIQUE (fact_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_versions_fact  ON fact_versions(fact_id);
@@ -165,8 +166,10 @@ ORIGINS = ("said", "confirmed", "inferred")
 # The trust a new or changed fact starts with, as a step from default_trust: what the person said or confirmed above
 # an unknown origin, the agent's own conclusion below it (measured: 40 of 40 conflicting pairs, see CHANGELOG 0.15.0).
 ORIGIN_TRUST = {"said": 0.1, "confirmed": 0.1, "inferred": -0.1}
+# agent (0.55.0): the Hermes profile (agent_identity) that wrote this version; a file an older version wrote has
+# the column NULL until a writer adds it, and facts written by one agent stay attributable in a shared store.
 SOURCE_FIELDS = ("via", "platform", "chat_type", "chat_id", "thread_id", "session_id", "user_id", "user_name",
-                 "origin", "workspace")
+                 "origin", "workspace", "agent")
 _SOURCE_COLUMNS = tuple(f"src_{f}" for f in SOURCE_FIELDS)
 CLOSED = ("changed", "ended")  # past versions that really held; 'corrected' ones never did
 _TS = "%Y-%m-%d %H:%M:%S"  # SQLite CURRENT_TIMESTAMP format, UTC

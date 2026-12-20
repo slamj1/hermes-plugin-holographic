@@ -1,6 +1,6 @@
 {
  "plugin": "hermes-plugin-holographic",
- "version": "0.47.1",
+ "version": "0.55.0",
  "made_by": "scripts/bridge_schema_snapshot.py",
  "sqlite": "3.53.1",
  "tables": {
@@ -344,7 +344,7 @@
    ]
   },
   "fact_versions": {
-   "sql": "CREATE TABLE fact_versions ( version_id INTEGER PRIMARY KEY AUTOINCREMENT, fact_id INTEGER NOT NULL, seq INTEGER NOT NULL, content TEXT NOT NULL, category TEXT DEFAULT 'general', tags TEXT DEFAULT '', valid_from TEXT, valid_to TEXT, valid_to_exact INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'current', recorded_at TEXT NOT NULL, recorded_on TEXT NOT NULL, closed_at TEXT, supersedes INTEGER, superseded_by INTEGER, trust_score REAL, src_via TEXT, src_platform TEXT, src_chat_type TEXT, src_chat_id TEXT, src_thread_id TEXT, src_session_id TEXT, src_user_id TEXT, src_user_name TEXT, src_origin TEXT, -- 0.15.0: said / confirmed / inferred; a file an older version created gets it on migration src_workspace TEXT, UNIQUE (fact_id, seq) )",
+   "sql": "CREATE TABLE fact_versions ( version_id INTEGER PRIMARY KEY AUTOINCREMENT, fact_id INTEGER NOT NULL, seq INTEGER NOT NULL, content TEXT NOT NULL, category TEXT DEFAULT 'general', tags TEXT DEFAULT '', valid_from TEXT, valid_to TEXT, valid_to_exact INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'current', recorded_at TEXT NOT NULL, recorded_on TEXT NOT NULL, closed_at TEXT, supersedes INTEGER, superseded_by INTEGER, trust_score REAL, src_via TEXT, src_platform TEXT, src_chat_type TEXT, src_chat_id TEXT, src_thread_id TEXT, src_session_id TEXT, src_user_id TEXT, src_user_name TEXT, src_origin TEXT, -- 0.15.0: said / confirmed / inferred; a file an older version created gets it on migration src_workspace TEXT, src_agent TEXT, -- 0.55.0: the Hermes profile that wrote this version (agent_identity); older rows NULL UNIQUE (fact_id, seq) )",
    "columns": [
     {
      "name": "version_id",
@@ -523,6 +523,13 @@
     },
     {
      "name": "src_workspace",
+     "type": "TEXT",
+     "notnull": false,
+     "default": null,
+     "pk": 0
+    },
+    {
+     "name": "src_agent",
      "type": "TEXT",
      "notnull": false,
      "default": null,
