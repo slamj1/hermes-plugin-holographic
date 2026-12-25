@@ -127,9 +127,12 @@ class _ReadOnlyStore(MemoryStore):
 
 # -- helpers --------------------------------------------------------------------------------------------------------
 
-def _zone(tz) -> tuple[tzinfo, str]:
-    """(tzinfo, its name): None = UTC; "+07:00" / "-03:30" a fixed offset; else an IANA name (zoneinfo)."""
-    if tz is None or tz == "" or tz == "UTC":
+def _zone(tz) -> tuple[tzinfo | None, str]:
+    """(tzinfo, its name): none given = (None, ""), the machine's own zone, as the store takes it; "+07:00" / "-03:30" a
+    fixed offset; else an IANA name (zoneinfo)."""
+    if tz is None or tz == "":
+        return None, ""
+    if tz == "UTC":
         return timezone.utc, "UTC"
     if isinstance(tz, tzinfo):
         return tz, str(getattr(tz, "key", None) or tz)
@@ -200,7 +203,7 @@ def _day(store: _ReadOnlyStore, timestamp) -> str | None:
     return store._local_day(timestamp) if timestamp else None
 
 
-def _iso_day(value, zone: tzinfo) -> str | None:
+def _iso_day(value, zone: tzinfo | None) -> str | None:
     """The day of an ISO 8601 moment in *zone* (a date alone, or a moment without an offset, as written); None when
     it is none, or no calendar holds it in *zone* (past the year 9999 once moved there)."""
     try:
@@ -212,18 +215,18 @@ def _iso_day(value, zone: tzinfo) -> str | None:
             return None
     try:
         return (moment.astimezone(zone) if moment.tzinfo else moment).date().isoformat()
-    except OverflowError:
+    except (OSError, OverflowError):  # OSError: the machine's own zone, before 1970 on Windows
         return None
 
 
-def _moment(value, zone: tzinfo) -> datetime | None:
+def _moment(value, zone: tzinfo | None) -> datetime | None:
     """A text that is an ISO 8601 moment and nothing else, in *zone* when it has an offset; else None."""
     if not isinstance(value, str):
         return None
     try:
         moment = datetime.fromisoformat(value)
         return moment.astimezone(zone) if moment.tzinfo else moment
-    except (ValueError, OverflowError):
+    except (OSError, ValueError, OverflowError):
         return None
 
 
@@ -447,10 +450,23 @@ class _Snapshot:
         current = {r["fact_id"]: r for r in self.rows(
             "SELECT fact_id, content, category, trust_score, retrieval_count, helpful_count, created_at, updated_at "
             "FROM facts ORDER BY fact_id")}
+        # A forgotten fact whose row lies beside its tombstone (a backup put back) is not in the map, as the next writer's
+        # open would leave it: with its versions and its copies, and those of any keep that has a tombstone.
+        beside, unsaid = set(), []
+        if self.history and self.has("forgotten"):
+            beside = set(s.beside_their_tombstone())
+            if self.has("fact_merges"):
+                beside |= {r["from_fact_id"] for r in self.rows(
+                    "SELECT from_fact_id, into_fact_id FROM fact_merges WHERE into_fact_id IN (SELECT fact_id FROM "
+                    "forgotten)")}
         versions: dict[int, list[dict]] = {}
         if self.history:
             for r in self.rows("SELECT * FROM fact_versions ORDER BY fact_id, seq"):
+                if r["fact_id"] in beside:
+                    unsaid.append(r["content"])
+                    continue
                 versions.setdefault(r["fact_id"], []).append(r)
+        unsaid += [current.pop(fact_id)["content"] for fact_id in beside & current.keys()]
         merges = {r["from_fact_id"]: r for r in self.rows(
             "SELECT from_fact_id, into_fact_id, merged_at FROM fact_merges ORDER BY from_fact_id")} \
             if self.has("fact_merges") else {}
@@ -508,6 +524,11 @@ class _Snapshot:
         speakers = {entity_key(name) for vs in versions.values() for v in vs
                     if (name := _shown(v.get("src_user_name"))) and entity_key(name)}
         ents, links = self._entities(facts, speakers)
+        if unsaid:  # a nickname only such a fact's text gave to a name other facts have
+            nicknames = s._aka_alias_keys(unsaid) - s._aka_alias_keys(f["text"] for f in facts.values())
+            for e in ents:
+                for key in ("aliases", "text_aliases"):  # a read-only store may list one under either
+                    e[key] = [a for a in e[key] if entity_key(a) not in nicknames]
         for fid, fact in facts.items():
             fact["ents"] = links.get(fid, [])
         self._weak(facts)
@@ -736,7 +757,7 @@ class _Snapshot:
             report = data["report"]
             # the night's moment: an ISO moment and nothing else (it is shown as written), in a calendar's range
             at = report.get("generated_at")
-            moment = _moment(at, self.made.tzinfo) if at is not None else None
+            moment = _moment(at, self.s.tz) if at is not None else None
             if at is not None and moment is None:
                 invalid.append({"file": "report", "id": "generated_at", "why": "generated_at"})
             day = moment.date().isoformat() if moment else None
@@ -808,8 +829,8 @@ class _Snapshot:
             extra = copy.get("extra_words") if isinstance(copy.get("extra_words"), list) else []
             out.append({"kind": "merge", "id": pid, "keep": ids[0], "copy": ids[1], "covered": bool(copy.get("covered")),
                         "extra": [w for w in extra if isinstance(w, str) and _shown(w) is not None],
-                        "created": _iso_day(rec.get("created"), self.made.tzinfo),
-                        "asked": _iso_day(rec.get("last_published"), self.made.tzinfo),
+                        "created": _iso_day(rec.get("created"), self.s.tz),
+                        "asked": _iso_day(rec.get("last_published"), self.s.tz),
                         "status": "open",
                         "current": all(current_version.get(i) == side.get("version_id")
                                        for i, side in zip(ids, (keep, copy)))})
@@ -908,7 +929,7 @@ class _Snapshot:
             created = data.get("created_at")
             if isinstance(created, (int, float)) and not isinstance(created, bool):
                 try:
-                    moment = datetime.fromtimestamp(created, self.made.tzinfo)
+                    moment = datetime.fromtimestamp(created, self.s.tz)
                 except (OverflowError, OSError, ValueError):  # 1e100, NaN, before the platform's epoch range
                     name = path.name if _QUEUE_FILE.fullmatch(path.name) and not _screen(path.name) else None
                     invalid.append({"file": "queue", "id": name, "why": "created_at"})
@@ -1010,7 +1031,8 @@ def export_map(store_path, *, hermes_home=None, tz=None, now: datetime | None = 
                max_facts: int | None = MAX_FACTS, max_entities: int | None = MAX_ENTITIES) -> dict:
     """The memory map of the store at *store_path* as a dict (schema_version, SNAP, ENT, FACTS, CONFLICTS, PENDING,
     TOMBS, MERGES, HIDDEN, FEED, ATTEMPTS). *hermes_home*: where the dreaming files are (none read without it).
-    *tz*: the zone of the snapshot's dates (IANA name or "+07:00"; UTC by default). *now*: the snapshot's moment.
+    *tz*: the zone of the snapshot's dates (IANA name or "+07:00"; the machine's own by
+    default, as the store's). *now*: the snapshot's moment.
     *config*: the plugin's settings search ranks by (its config.yaml path, or the plugins.hermes-memory-store section
     as a dict); None = the plugin's defaults. *max_facts* / *max_entities*: the size limit (None: none; see
     _limit). Read-only; raises FileNotFoundError when there is no store file."""
@@ -1020,6 +1042,7 @@ def export_map(store_path, *, hermes_home=None, tz=None, now: datetime | None = 
     zone, zone_name = _zone(tz)
     made = (now or datetime.now(timezone.utc))
     made = (made if made.tzinfo else made.replace(tzinfo=timezone.utc)).astimezone(zone)
+    zone_name = zone_name or made.isoformat()[-6:]  # the machine's offset at that moment: "+07:00"
     store = _ReadOnlyStore(store_path, tz=zone)
     try:
         snapshot = _Snapshot(store, made, zone_name, hermes_home, _ranking(config)).build()
@@ -1034,7 +1057,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Read-only memory map of one holographic store, as JSON.")
     parser.add_argument("--store", required=True, help="the store file (memory_store.db or a scope's .db)")
     parser.add_argument("--hermes-home", help="read the dreaming files under this directory (only for its store)")
-    parser.add_argument("--tz", help="zone of the dates: an IANA name or +HH:MM (default UTC)")
+    parser.add_argument("--tz", help="zone of the dates: an IANA name or +HH:MM (default: the machine's own)")
     parser.add_argument("--now", help="the snapshot's moment, ISO 8601 (default: now)")
     parser.add_argument("--config", help="Hermes config.yaml: the search settings that order contradictions "
                                          "(default: the plugin's defaults)")

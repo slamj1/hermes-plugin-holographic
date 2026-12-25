@@ -16,14 +16,21 @@ from . import holographic as hrr
 from .entities import _MAX_COUNTED_IDS
 from .graph import GRAPH_MAX_ENTITY_DEGREE, GRAPH_NEIGHBOUR_CAP
 from . import text as _text
-from .embeddings import FIRST_MODEL_FLOOR, VECTORS, Meaning, VectorIndex
-from .history import CLOSED, error_kind, version_state
+from .embeddings import FIRST_MODEL_FLOOR, VECTORS, Meaning, VectorIndex, z_bar
+from .history import CLOSED, HistoryMixin, error_kind, version_state
 from .text import (CJK_NEGATORS, CLAIM_WORDS, UNSEGMENTED, analyze, content_chars, contrastive, korean_negation,
                    negators, content_keys, content_stems, gram_coverage, gram_held, is_chinese, is_greeting, is_sea, name_forms,
                    name_lemmas, query_grams, query_terms, question_parts, run_grams, soft_jaccard, soft_overlap, words,
                    zh_char_text)
 
 logger = logging.getLogger(__name__)
+
+# A long message compared sentence by sentence (by_sentences, embedding_long_messages): the bar is z_bar with this margin.
+# Set 2026-12-23 on the dev half of tools/household.py (made-up facts, English and Russian, questions put inside unrelated
+# texts), stores of 42 and 199 facts, gemini-embedding-2 and text-embedding-3-small. A z grows with the store: a fixed
+# 3.5, which holographic-memory uses, found less among 42 facts. On the test half, run once: hits 4 -> 48 of 100 at 42 facts
+# and 4 -> 38 at 199 with gemini-embedding-2; 4 -> 69 at both with text-embedding-3-small, with 0.4 and 1.7 stray facts.
+SENTENCE_FACTS, SENTENCE_PAIRS, SENTENCE_MARGIN = 5, 5, 0.5
 
 
 def _only_latin_language(text: str, language: str) -> bool:
@@ -40,13 +47,28 @@ _ROLE_ENTITY, _ROLE_CONTENT = hrr.ROLE_ENTITY, hrr.ROLE_CONTENT
 # tokens unicode61 indexed, adjacent (deleting them gave "pve01", which matches nothing).
 _FTS_OPERATORS = str.maketrans({c: " " for c in '"()*^:-+'})
 _RE_UNSEGMENTED = UNSEGMENTED
-# A count or a year ("3", "2026"), a time ("15:30", "9.30", "5pm") or a date ("17.11", "17.11.2026", "20/06",
-# "2026-11-17"): is_identifier keeps it exact, but it says when or how many, not what a message is about. In relevant()
-# it is one of the message's words, never required of a fact nor enough on its own (review 2026-11-17, H1: "Сегодня
-# 17.11, на каком байке ездит Леон?" recalled nothing, "Wake me up at 15:30" a ballet class at 15:30). A longer
-# number (a phone, an order) and the other shapes ("10.0.0.5", "3.8.6", "pve-01") stay identifiers.
-_PLAIN_NUMBER = re.compile(r"\d{1,4}|\d{1,2}(?:[:.]\d{2})?(?:am|pm)|\d{1,2}:\d{2}"
-                           r"|\d{1,2}[./]\d{1,2}(?:[./](?:\d{2}|\d{4}))?|\d{4}-\d{2}-\d{2}")
+
+
+
+def _says_little(number: str) -> bool:
+    """A number too common to pick a fact out: of one digit or two, or a year. "443", "3.12", "8095" are not."""
+    digits = "".join(c for c in number if c.isdigit())
+    return len(digits) < 3 or bool(re.fullmatch(r"(?:19|20)\d\d", digits))
+
+
+def _numbered(text: str) -> list[tuple[str, str]]:
+    """The numbers of *text* that name one thing (_names_one_thing), each with the first four letters of the word before
+    it, whatever its case form: ("tick", "4521"), («тике», "4999"); "" for a short word or none («за 5000»)."""
+    return [((m[1] or "")[:4].casefold(), m[2]) for m in re.finditer(
+        r"(?:(?<![^\W\d_])([^\W\d_]{4,24})[ \t]{1,3}[#№]?)?(?<![\w.,:/-])(\d{4,})(?![\w:/-])", text) if _names_one_thing(m[2])]
+
+
+def _names_one_thing(number: str) -> bool:
+    """Four digits and more in a row that are not a year: a port, a ticket, an order. A fact that holds it is what a
+    message of any length asks about (seven and more are identifiers: text.is_plain_number)."""
+    return bool(re.fullmatch(r"\d{4,}", number)) and not _says_little(number)
+
+
 # A letter or digit written against unsegmented script ("用keyring保存"): FTS5 holds the two as one token (_glued).
 # One character of that script, not a run (Codex review on GitHub: UNSEGMENTED's runs made a long run with no letter
 # after it n² steps, 16 s for 30,000 characters).
@@ -202,12 +224,12 @@ class _Corpus:
 # current, else the snapshot taken when it was closed.
 _AS_OF_TEMPLATE = (
     "(SELECT v.version_id, v.fact_id, v.seq, v.content, v.category, v.tags, v.status, v.valid_from, v.valid_to, "
-    "v.valid_to_exact, v.recorded_on, v.recorded_at AS created_at, COALESCE(v.closed_at, v.recorded_at) AS updated_at, "
+    "v.valid_to_exact, v.recorded_on, " + HistoryMixin.NEXT_BY + " AS next_by, v.recorded_at AS created_at, COALESCE(v.closed_at, v.recorded_at) AS updated_at, "
     "COALESCE(c.trust_score, v.trust_score, ?) AS trust_score, 0 AS retrieval_count, NULL AS hrr_vector{merged} "
     "FROM fact_versions v LEFT JOIN facts c ON c.fact_id = v.fact_id AND v.status = 'current' {join}"
-    "WHERE v.status != 'corrected' AND (v.valid_from IS NULL OR v.valid_from <= ?) AND (v.valid_to IS NULL OR v.valid_to > ?)"
-    "{gone})")
-# A merged version (0.19.0) carries its merge row: the day it was merged clips it (HistoryMixin.clip_merged). A file
+    "WHERE v.status != 'corrected' AND (v.valid_from IS NULL OR v.valid_from <= ?) AND (v.valid_to IS NULL OR "
+    + HistoryMixin.ENDS + " > ?){gone})")
+# A merged version (0.19.0) carries its merge row: the day it was merged clips it (HistoryMixin.clip_version). A file
 # no writer of 0.19.0 has opened has no fact_merges table: a reader of it takes the source without the join.
 _AS_OF_MERGED = {"merged": ", m.merged_at, m.into_fact_id AS merged_into",
                  "join": "LEFT JOIN fact_merges m ON m.from_fact_id = v.fact_id AND v.status = 'merged' "}
@@ -215,7 +237,7 @@ _AS_OF_SOURCE = _AS_OF_TEMPLATE.format(**_AS_OF_MERGED, gone="")
 _AS_OF_SOURCE_PLAIN = _AS_OF_TEMPLATE.format(merged="", join="", gone="")
 # Every column a candidate read may return: the facts table's, the as_of source's extras and the FTS rank. Anything
 # else in a row (a column left by another program) is not ours and never reaches a result (_fact_row).
-_AS_OF_EXTRA = ("version_id", "seq", "status", "valid_from", "valid_to", "valid_to_exact", "recorded_on", "merged_at",
+_AS_OF_EXTRA = ("version_id", "seq", "status", "valid_from", "valid_to", "valid_to_exact", "recorded_on", "next_by", "merged_at",
                 "merged_into")
 # unhelpful_count (0.37.0) is ours but not in _FACT_COLUMNS: a reader of a file no 0.37.0 writer migrated has none
 _ROW_KEYS = frozenset([c.strip() for c in _FACT_COLUMNS.split(",")] + ["unhelpful_count", "hrr_vector",
@@ -449,7 +471,7 @@ class FactRetriever:
         # (_corpus_rank) then orders them by the versions of that date only.
         for found in self.search(query, category=category, min_trust=min_trust, limit=max(limit * 10, 100),
                                  corpus=self._as_of(day)):
-            v = self.store.clip_merged(found)  # a merged version (0.19.0) holds until the day of the merge
+            v = self.store.clip_version(found)  # a merged version (0.19.0) holds until the day of the merge
             if v is None:
                 continue
             state, why = version_state(v, day)
@@ -722,6 +744,12 @@ class FactRetriever:
         ids, matrix, hashes = self.vector_index(tag, table).matrix_with_hashes(int(vector.shape[0]))
         return Meaning(ids, matrix @ vector, weight, hashes, floor_admits, min_score) if ids else None
 
+    def meanings(self, vectors: list, tag: str, weight: float, floor_admits: bool = False, min_score=FIRST_MODEL_FLOOR,
+                 table: str = VECTORS) -> list[Meaning] | None:
+        """meaning() for each of several *vectors* of one model, over one reading of the store."""
+        ids, matrix, hashes = self.vector_index(tag, table).matrix_with_hashes(int(vectors[0].shape[0]))
+        return [Meaning(ids, matrix @ v, weight, hashes, floor_admits, min_score) for v in vectors] if ids else None
+
     @staticmethod
     def matched_words(query: str, content: str) -> list[str]:
         """The informative words of *query* that *content* holds, in any word form (0.32.0, why a fact was recalled):
@@ -798,6 +826,34 @@ class FactRetriever:
                 if len(out) >= limit:
                     break
         return out
+
+    def by_sentences(self, sentences: list[str], meanings: list[Meaning], *, min_trust: float,
+                     min_score: float | None = None) -> list[dict]:
+        """A long message, sentence by sentence (*meanings*: one for each): of each sentence's SENTENCE_FACTS closest
+        facts, the SENTENCE_PAIRS closest pairs of the whole message, and of those the facts that stand out for their
+        sentence (z_bar with SENTENCE_MARGIN; with embedding_floor_admits the owner's floor alone, as in Meaning.standout) and
+        name whoever it names; closest first, each fact once."""
+        eligible = {r[0] for r in self.store.read("SELECT fact_id FROM facts WHERE trust_score >= ?", (min_trust,))}
+        pairs = []
+        for n, meaning in enumerate(meanings):
+            closest = [(fact_id, sim) for fact_id, sim in meaning.ranked() if fact_id in eligible][:SENTENCE_FACTS]
+            pairs += [(-sim, n, fact_id) for fact_id, sim in closest]
+        floor_alone = min_score is not None and meanings[0].floor_admits
+        bar = z_bar(len(meanings[0].sims), SENTENCE_MARGIN)
+        pairs = [(n, fact_id) for sim, n, fact_id in sorted(pairs)[:SENTENCE_PAIRS]
+                 if (floor_alone or meanings[n].z(fact_id) >= bar) and (min_score is None or -sim >= min_score)]
+        rows = {f["fact_id"]: f for f in self._rows(list({fact_id for _, fact_id in pairs}), None, min_trust)}
+        out: dict[int, dict] = {}
+        for n, fact_id in pairs:
+            fact = rows.get(fact_id)
+            if fact_id in out or fact is None or not meanings[n].fits(fact_id, fact["content"], fact.get("tags")) \
+                    or not self.names_fit(sentences[n], fact):
+                continue
+            fact.pop("hrr_vector", None)
+            fact["similarity"] = round(meanings[n].sims[fact_id], 4)
+            fact["score"] = meanings[n].sims[fact_id] * fact["trust_score"]
+            out[fact_id] = fact
+        return list(out.values())
 
     def beyond_words(self, meaning: Meaning, query: str, words: list[dict], *, exclude=(), category: str | None = None,
                      min_trust: float = 0.3, k: int, beat: float, z_min: float, min_score: float | None = None) -> list[dict]:
@@ -1100,8 +1156,26 @@ class FactRetriever:
                         (char_cov >= max(0.5, min_coverage) and two):
                     gram_kept.append(f)
         terms = [t for t in query_terms(_RE_UNSEGMENTED.sub(" ", query or "")) if t.word]
-        numbers = {t for t in terms if t.identifier and _PLAIN_NUMBER.fullmatch(t.word)}  # words, not identifiers
+        # A count, a time or a date ("3", "15:30", "17.11.2026", "16gb") is kept exact by is_identifier, but it says when
+        # or how many, not what a message is about: never required of a fact nor enough on its own (review 2026-11-17,
+        # H1: "Сегодня 17.11, на каком байке ездит Леон?" recalled nothing), and it lowers no coverage: a message with a
+        # number recalls what it recalls without it (2026-12-23). A message of numbers alone is about them.
+        numbers = {t for t in terms if t.identifier and _text.is_plain_number(t.word)}
+        if len(numbers) == len(terms):
+            numbers = set()
         identifiers = [t for t in terms if t.identifier and t not in numbers]
+        # "What is ticket 4521 about?" is not about ticket 4522: while a candidate holds the number asked about, those that
+        # hold another of its kind and not it are left out. A fact without such a number stays: the number may be an amount.
+        # When no candidate holds it, only those that number the same kind of thing go: "ticket 4999" is not ticket 4521
+        # (Codex review of #262).
+        asked = [t for t in numbers if _names_one_thing(t.word)]
+        if asked:
+            held_by = {f["fact_id"]: any(t.found_in(analyze(_fact_text(f))) for t in asked) for f in candidates}
+            kinds, known = {k for k, n in _numbered(query or "")}, any(held_by.values())
+            candidates = [f for f in candidates if held_by[f["fact_id"]] or not any(
+                known or (k and k in kinds) for k, n in _numbered(_fact_text(f)))]
+            stay = {f["fact_id"] for f in candidates}
+            gram_kept = [f for f in gram_kept if f["fact_id"] in stay]
         if identifiers:  # "qx-vps" inside Chinese text: the character overlap must not stand in for the host
             gram_kept = [f for f in gram_kept
                          if any(t.found_in(analyze(_fact_text(f))) for t in identifiers)]
@@ -1128,7 +1202,9 @@ class FactRetriever:
             return gram_kept
         # A word no fact contains still says what the message is about: it counts against coverage, weighted like the
         # most common known word, so "do submarines deploy on Jupiter?" is not "about" a fact that mentions deploy.
-        total = sum(weights.values()) + len(unknown) * min(weights.values())
+        # Numbers are left out: each counts for the facts that hold it (below).
+        total = sum(w for t, w in weights.items() if t not in numbers) \
+            + sum(t not in numbers for t in unknown) * min(weights.values())
         # keys of the words that may be names: compared by keys, as "José" is "jose" and "Peter's" "peter" to a term
         name_keys = {k for name in _inner_capitals(query or "") for w in analyze(name).words for k in w.keys}
         held: dict = {}  # term -> facts that hold the word itself (the FTS count also takes "carpet" for "car")
@@ -1165,9 +1241,13 @@ class FactRetriever:
             # recall, 87 % of Hindi and 80 % of Arabic questions about facts the store does not hold recalled one); a
             # known entity's facts the message mentions come by the entity (prefetch).
             matched = [t for t, s in strength.items() if s]
-            lone = len(terms) > 1 and len(matched) == 1 and freq[matched[0]] > 1 \
-                and (any(c.lower() != c.upper() for c in matched[0].word) or (name_forms(matched[0].word) | {matched[0].word}).isdisjoint(safe_names)) \
-                and matched[0].keys.isdisjoint(name_keys) and held_by_others(matched[0])
+            # Numbers count neither as words of the message ("router 99" is a message of one word) nor, small ones and
+            # years, as a shared word ("3 posts" and "3 rooms", two things of one year).
+            telling = [t for t in matched if not (t in numbers and _says_little(t.word))]
+            lone = len(terms) - len(numbers) > 1 and len(telling) == 1 and freq[telling[0]] > 1 \
+                and (any(c.lower() != c.upper() for c in telling[0].word) or (name_forms(telling[0].word) | {telling[0].word}).isdisjoint(safe_names)) \
+                and telling[0].keys.isdisjoint(name_keys) and held_by_others(telling[0])
+            held_numbers = sum(weights[t] for t in matched if t in numbers)
             # A keyword alone usually does not recall a fact (plan P12 (a), 2026-12-02): when no word of the message is in the
             # fact's own text, only in its keywords, the fact needs two words of the message — two words, not two
             # forms of one ("музыку", "музыкальное"), not numbers; a root in its own text counts as one — or the whole
@@ -1182,9 +1262,11 @@ class FactRetriever:
                 # #193: an English fact may hold the Estonian topic only in its keywords. It still fills spare
                 # slots only, and must pass the usual exact-match, coverage and shared-word checks.
                 exact = estonian_query and _only_latin_language(fact.get("content") or "", "en")
-            if any(t.identifier and t not in numbers and s for t, s in strength.items()) or fact in gram_kept:
+            if any(t.identifier and s for t, s in strength.items() if t not in numbers or _names_one_thing(t.word)) \
+                    or fact in gram_kept:
                 kept.append(fact)
-            elif exact and not lone and sum(weights[t] * s for t, s in strength.items()) / total >= min_coverage:
+            elif exact and not lone \
+                    and sum(weights[t] * s for t, s in strength.items()) / (total + held_numbers) >= min_coverage:
                 (by_keyword_only if by_keywords else kept).append(fact)
             elif self.clause_coverage and exact and not grams and not by_keywords:
                 left_out.append((fact, strength))
@@ -1350,6 +1432,22 @@ class FactRetriever:
             return 0.0
         return overlap
 
+    @staticmethod
+    def _named_claim(claim: tuple[tuple, bool], places: dict, shared: set, others: set) -> tuple[tuple, bool] | None:
+        """*claim* (a text's, without its linked names) with each entity of *others* the text mentions (*places*:
+        entity_mentions) as one word: not its words, so a long name, a common part ("Marlow Dental") or a negation in it
+        does not count. None when the text does not mention a *shared* entity first: "Nina works at Vela" is about Nina,
+        not about Vela."""
+        said = others & places.keys()
+        subject = min((places[e] for e in shared if e in places), default=None)
+        if subject is None or any(places[e] <= subject for e in said):
+            return None
+        return claim[0] + tuple(frozenset({f"entity {e}"}) for e in sorted(said)), claim[1]
+
+    def _both_claims(self, texts: tuple[str, str], linked: tuple[set, set], names: set) -> tuple:
+        """The claims of two texts without the words of each one's linked names, and of *names* (words) in either."""
+        return tuple(self._claim(text, words_ | names) for text, words_ in zip(texts, linked))
+
     def write_check(self, fact_id: int, limit: int = 3) -> dict:
         """Facts that look like a near-duplicate of fact *fact_id* or a possible conflict with it (advisory: the
         agent decides; nothing is changed). Candidates: facts sharing an entity, plus the keyword neighbours."""
@@ -1374,7 +1472,8 @@ class FactRetriever:
             links.setdefault(r["fact_id"], set()).add(r["entity_id"])
         own_words = {w for e in own_entities for w in words(entity_names.get(e, ""))}
         own_keys, own_claim = content_keys(content), self._claim(content, own_words)
-        similar, conflicts = [], []
+        own_places = self.store.entity_mentions(content) if own_entities else {}
+        similar, conflicts, by_name = [], [], []
         for other in self.store.read("SELECT fact_id, content FROM facts WHERE fact_id IN ({})".format(
                 ",".join("?" * len(candidate_ids))), sorted(candidate_ids)):
             other_entities = links.get(other["fact_id"], set())
@@ -1388,19 +1487,46 @@ class FactRetriever:
                 conflicts.append(entry)  # before duplicates: "budget is 500" / "budget is 600" is an update
             elif overlap >= 0.7 and own_claim[1] == other_claim[1]:
                 similar.append(entry)
+            elif shared:
+                # A linked name only one of them has may be the claim: without it "Nina works at Vela" and "Nina works at
+                # Orin" are the same (#269).
+                differ, places = own_entities ^ other_entities, self.store.entity_mentions(other["content"])
+                # One that both texts mention is no difference, whichever of them the agent linked it to, nor is a shorter
+                # name inside a shared one, "John" in "John Smith": it is left out of both, as a name linked to both is.
+                both = differ & own_places.keys() & places.keys()
+                said = {w for e in both for w in words(entity_names.get(e, ""))}
+                own, its = self._both_claims((content, other["content"]), (own_words, other_words), said) \
+                    if both else (own_claim, other_claim)
+                own_named = self._named_claim(own, own_places, shared, differ - both)
+                other_named = self._named_claim(its, places, shared, differ - both)
+                if own_named and other_named and self._conflicting(own_named, other_named) >= 0.3:
+                    by_name.append(entry)
         by_overlap = lambda xs: sorted(xs, key=lambda e: e["word_overlap"], reverse=True)[:limit]  # noqa: E731
-        return {"similar": by_overlap(similar), "possible_conflicts": by_overlap(conflicts),
+        return {"similar": by_overlap(similar), "possible_conflicts": (by_overlap(conflicts) + by_overlap(by_name))[:limit],
                 "past_versions": self._past_versions(fact_id, content, own_keys, limit)}
 
+    @staticmethod
+    def _said_words(text: str) -> list[frozenset]:
+        """Every word of *text* in its order, function words included, by its keys (word and stems); unsegmented text
+        by its characters, without the Chinese particles that say nothing (的, 都, 了)."""
+        out = []
+        for word in analyze(text).words:
+            if UNSEGMENTED.search(word.text):
+                out += [frozenset({ch}) for ch in word.text if ch.isalnum() and ch not in "的都了"]
+            else:
+                out.append(word.keys - word.forms if word.forms else word.keys)
+        return out
+
     def near_duplicate(self, content: str) -> int | None:
-        """A current fact that says nearly what *content* says — write_check's "similar" (word overlap of 0.7 or
-        more, the same polarity), checked before anything is stored — or None. A possible conflict is not a duplicate:
-        "the budget is 500" / "the budget is 600" is a change."""
-        own_keys, own_claim = content_keys(content), self._claim(content, set())
+        """A current fact that says what *content* says: the same words in the same order, whatever their form, case and
+        punctuation — or None. auto_extract stores nothing then and tells nobody, so anything else is a fact of its own:
+        a step more or less, "before" / "after", another number. Kept twice is what `review` shows and `merge` mends;
+        not kept is lost (write_check's "similar", word overlap of 0.7, is only advice)."""
+        own, signs = self._said_words(content), sorted(re.findall(r"[+#%$€£<>=]", content))
         for other in self.search(content, min_trust=0.0, limit=10, roots=False):
-            other_claim = self._claim(other["content"], set())
-            if soft_jaccard(own_keys, content_keys(other["content"])) >= 0.7 and own_claim[1] == other_claim[1] \
-                    and self._conflicting(own_claim, other_claim) < 0.3:
+            said = self._said_words(other["content"])
+            if len(said) == len(own) and not any(a.isdisjoint(b) for a, b in zip(own, said)) \
+                    and sorted(re.findall(r"[+#%$€£<>=]", other["content"])) == signs:
                 return other["fact_id"]
         return None
 

@@ -11,7 +11,7 @@ import unicodedata
 
 from .entity_names import (_AKA_MAX, _AKA_WINDOW, _ENTITY_MAX_CHARS, _QUOTED_MAX_CHARS, _QUOTED_MAX_WORDS, _RE_AKA,
                            _RE_QUOTED, _RE_WORD, _aka_side, _capitalized_phrases, _cased_word_in, _clean_given,
-                           _entity_key_0160, _found_between_cuts, _inline_gap, _is_capitalized, _legacy_aliases,
+                           _entity_key_0160, _inline_gap, _is_capitalized, _legacy_aliases, _place_between_cuts,
                            _mention_stretches, _mixed, _name_shaped, _outside_plain_quotes, _straight_quoted, _uncased,
                            _valid_entity, _without_code, entity_key, fold)
 from .history import NotFound
@@ -801,7 +801,12 @@ class EntityMixin:
             return self._entry["entities"][3]
 
     def mentioned_entity_ids(self, text: str) -> set[int]:
-        """Known entities whose name (or alias) occurs in *text* as a run of words: a Latin-script name as written
+        """Known entities mentioned in *text* (entity_mentions, without the places)."""
+        return set(self.entity_mentions(text))
+
+    def entity_mentions(self, text: str) -> dict[int, int]:
+        """{entity_id: about where *text* first mentions it, to tell which of two comes first}.
+        Known entities whose name (or alias) occurs in *text* as a run of words: a Latin-script name as written
         (or with 's), a name in another script by its keys, so "Маши" and "Машу" mention "Маша" and "لإيرما" mentions
         "إيرما", while "jeans" does not mention "Jean" and "машина" not "Маша". Looked up by each word's keys, not by
         scanning names. The text is read in NFKC, as names are indexed, and stretch by stretch between separators
@@ -816,7 +821,8 @@ class EntityMixin:
         one in a script without case are mentioned as before."""
         text = unicodedata.normalize("NFKC", text or "")
         index = self._known_entities()
-        found = set()
+        found: dict[int, int] = {}
+        lowered_text, end = text.lower(), 0
         for stretch in _mention_stretches(text):
             sequence = analyze(stretch).words
             capitals = {w.text for w in analyze(" ".join(
@@ -824,17 +830,18 @@ class EntityMixin:
             lemmas = [name_lemmas(w.text) if w.text in capitals and not w.stop and not w.identifier else frozenset()
                       for w in sequence]
             for i, word in enumerate(sequence):
+                at = max(lowered_text.find(word.text, end), end)  # a folded word is not found: right after the last one
+                end = at + 1
                 for first in word.keys | lemmas[i]:
                     for entity_id, key, written, capital in index.get(first, ()):
                         if entity_id not in found and len(sequence) - i >= len(key) and (
                                 not capital or word.text in capitals or word.text.replace("ё", "е") == written[0]) and all(
                                 sequence[i + j].text in forms if exact else not forms.isdisjoint(sequence[i + j].keys)
                                 or written[j] in lemmas[i + j] for j, (forms, exact) in enumerate(key)):
-                            found.add(entity_id)
-        lowered_text = text.lower()
+                            found[entity_id] = at
         for entity_id, name in index.get(".", ()):  # ".NET" with its dot, not the word "net" (0.16.1)
-            if entity_id not in found and re.search(r"(?<![\w.])" + re.escape(name) + r"(?!\w)", lowered_text):
-                found.add(entity_id)
+            if entity_id not in found and (dotted := re.search(r"(?<![\w.])" + re.escape(name) + r"(?!\w)", lowered_text)):
+                found[entity_id] = dotted.start()
         substring_names = index.get("", ())
         if substring_names and UNSEGMENTED.search(text):  # a name in Chinese/Thai text has no spaces around it
             if is_chinese(text):
@@ -843,13 +850,14 @@ class EntityMixin:
                 folded = analyze(text).text
                 cuts = zh_word_cuts(folded)
                 for entity_id, name in substring_names:
-                    if entity_id not in found and _found_between_cuts(folded, text_fold(name), cuts):
-                        found.add(entity_id)
+                    at = _place_between_cuts(folded, text_fold(name), cuts)
+                    if at >= 0:  # the name may stand before an alias found above, or after it
+                        found[entity_id] = min(at, found.get(entity_id, at))
             else:
-                lowered = text.lower()
                 for entity_id, name in substring_names:
-                    if name in lowered:
-                        found.add(entity_id)
+                    at = lowered_text.find(name)
+                    if at >= 0:
+                        found[entity_id] = min(at, found.get(entity_id, at))
         return found
 
     def _resolve_entity(self, name: str) -> int:
@@ -945,6 +953,39 @@ class EntityMixin:
             if any(_in_a_row(words, _key_words(name)) for name in names if name and name.strip()):
                 found.add(entity_id)
         return found
+
+    def _given_only_by(self, texts, entity_ids, fact_ids) -> set[int]:
+        """Which of *entity_ids* (names no fact is linked to) only the facts *fact_ids* gave: one of *texts* names it, and
+        not by an alias alone (an alias may be a common word, "studio"), or a version of theirs kept its name, and no
+        version of another fact does (review 2026-12-22)."""
+        marks = ",".join("?" * len(fact_ids))
+        named = [(_key_words(t), self._named_in(t, entity_ids)) for t in texts]
+        own = {}
+        for entity_id in entity_ids:
+            row = self._one("SELECT name FROM entities WHERE entity_id = ?", (entity_id,))
+            if row is None:
+                continue
+            words = _key_words(row["name"])
+            aliases = [_key_words(r[0]) for r in self._conn.execute(
+                "SELECT alias FROM entity_aliases WHERE entity_id = ?", (entity_id,))]
+            kept = self._one("SELECT 1 FROM version_names n JOIN fact_versions v ON v.version_id = n.version_id "
+                             f"WHERE n.name = ? AND v.fact_id IN ({marks})", (row["name"], *fact_ids))
+            if kept or any(entity_id in found and (_in_a_row(said, words) or not any(_in_a_row(said, a) for a in aliases))
+                           for said, found in named):
+                own[entity_id] = (row["name"], words)
+        for entity_id, (name, _) in list(own.items()):
+            if self._one("SELECT 1 FROM version_names n JOIN fact_versions v ON v.version_id = n.version_id "
+                         f"WHERE n.name = ? AND v.fact_id NOT IN ({marks})", (name, *fact_ids)):
+                del own[entity_id]
+        if own:
+            for r in self._conn.execute(f"SELECT content FROM fact_versions WHERE fact_id NOT IN ({marks})",
+                                        list(fact_ids)).fetchall():
+                said = _key_words(r[0])
+                for entity_id in [i for i, (_, words) in own.items() if _in_a_row(said, words)]:
+                    del own[entity_id]
+                if not own:
+                    break
+        return set(own)
 
     def _relink(self, fact_ids) -> None:
         """Link facts to their entities again from their own text, as a new text does (declared links stay)."""

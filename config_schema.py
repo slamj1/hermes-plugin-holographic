@@ -29,8 +29,9 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             description="Changing models rebuilds the stored vectors.",
         ),
         ProviderField(
-            "embedding_key_env", "API key environment variable", default="OPENAI_API_KEY", group=_BASIC,
-            description="Enter the name of the variable that holds the API key. Set its value in the profile's environment.",
+            "embedding_key_env", "API key environment variable", group=_BASIC, placeholder="OPENAI_API_KEY",
+            description="Enter the name of the variable that holds the API key. Set its value in the profile's environment. "
+                        "Blank: OPENAI_API_KEY for OpenAI's own address, no key for any other.",
         ),
         ProviderField(
             "embedding_fallback_url", "Spare embeddings API URL", group=_ADVANCED,
@@ -44,7 +45,8 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         ),
         ProviderField(
             "embedding_fallback_key_env", "Spare endpoint's key variable", group=_ADVANCED,
-            description="The name of the variable that holds the spare endpoint's key. Blank: the first endpoint's.",
+            description="The name of the variable that holds the spare endpoint's key. Blank: the first endpoint's, but "
+                        "OpenAI's key goes to OpenAI only.",
         ),
         ProviderField(
             "embedding_reserve_url", "Reserve model's API URL", group=_ADVANCED,
@@ -57,7 +59,8 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         ),
         ProviderField(
             "embedding_reserve_key_env", "Reserve model's key variable", group=_ADVANCED,
-            description="The name of the variable that holds the reserve endpoint's key. Blank: OPENAI_API_KEY.",
+            description="The name of the variable that holds the reserve endpoint's key. Blank: OPENAI_API_KEY for "
+                        "OpenAI's own address, no key for any other.",
         ),
         ProviderField(
             "embedding_dimensions", "Vector dimensions", kind=KIND_NUMBER, group=_ADVANCED,
@@ -80,6 +83,12 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             "embedding_prefetch_facts", "Facts recalled by meaning alone", kind=KIND_SELECT, default="1",
             options=tuple(ProviderFieldOption(str(count), str(count)) for count in range(4)), group=_ADVANCED,
             description="Maximum facts recalled by meaning alone before a reply. At 0, meaning can still affect ranking.",
+        ),
+        ProviderField(
+            "embedding_long_messages", "Search long messages sentence by sentence", kind=KIND_SELECT, default="off",
+            options=_ON_OFF, group=_ADVANCED,
+            description="A message over 500 characters is compared by meaning sentence by sentence before a reply; up to "
+                        "4000 characters of it are sent. Up to three facts replace the usual list.",
         ),
         ProviderField(
             "embedding_weight", "Weight of semantic similarity", kind=KIND_NUMBER, default="0.3", group=_ADVANCED,

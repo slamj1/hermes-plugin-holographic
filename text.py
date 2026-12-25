@@ -982,6 +982,30 @@ def is_identifier(token: str) -> bool:
         any(c in token for c in "._:/") or ("-" in token and token.isascii())))
 
 
+# A date, a time, an amount, an ordinal, a percentage: digits, their separators, and a unit at most.
+_RE_PLAIN_NUMBER = re.compile(
+    r"[#№$€£¥₽฿]?\d+(?:[.,:/–-]\d+)*(?:-?(?:го|му|ой|ый|ий|ая|ое|ые|ых|ми|м|й|я|е|х|к|кг|г|км|см|мм|л|мл|мин|ч|гб|мб|тб|р|руб|шт)"
+    r"|k|m|gb|mb|tb|kg|g|km|cm|mm|l|ml|oz|lb|min|h|am|pm|st|nd|rd|th|x)?[%$€£¥₽฿]?", re.IGNORECASE)
+# A day with its month and year: "25.12.2026", "05.11.26", "2026-12-25"; "1.2.3" and "3.12.10" are versions.
+_RE_DAY = re.compile(r"(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:19|20)\d\d|(?:0[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.\d\d"
+                     r"|(?:19|20)\d\d\.(?:0?[1-9]|1[0-2])\.(?:0?[1-9]|[12]\d|3[01])")
+
+
+# Digits in groups by hyphens or slashes that are no date: a phone, an order ("8-916-123-45-67")
+_RE_GROUPED = re.compile(r"\d+(?:[-/–]\d+){2,}")
+_RE_DATE = re.compile(r"(?:19|20)\d\d[-/–](?:0?[1-9]|1[0-2])[-/–](?:0?[1-9]|[12]\d|3[01])"
+                      r"|(?:0?[1-9]|[12]\d|3[01])[-/–](?:0?[1-9]|[12]\d|3[01])[-/–](?:(?:19|20)\d\d|\d\d)")
+
+
+def is_plain_number(token: str) -> bool:
+    """A number that says how many or when ("3", "2027", "20.11", "21:00", "25.12.2026", "16gb", "50%"), and names nothing:
+    not a version or an address of three and more parts ("0.21.6", "10.0.0.7"), a code with letters ("srv1") or a phone
+    (seven digits and more in a row, or groups that are no date)."""
+    return bool(_RE_PLAIN_NUMBER.fullmatch(token)) and not re.fullmatch(r"\d{7,}", token) \
+        and (token.count(".") < 2 or bool(_RE_DAY.fullmatch(token))) \
+        and (not _RE_GROUPED.fullmatch(token) or bool(_RE_DATE.fullmatch(token)))
+
+
 # -- stemming ------------------------------------------------------------------------------------------------------
 
 # Arabic light10 (Larkey, Ballesteros and Connell; the stemmer Lucene ships): one prefix, then each suffix in turn,
@@ -1422,11 +1446,19 @@ def stem(word: str, lang: str | None = None) -> str:
     return fold(_snowball(stemmer, word, lang)) if stemmer else word
 
 
+# A Snowball stemmer keeps the word it works on, and its place in it, on itself, and _STEMMERS has one per language for
+# the whole process: two turns inside stemWord at once wrote over each other's word. One of them lost its recall to an
+# IndexError, or got a wrong stem, which stayed in the caches (issue #274). Only _snowball calls stemWord.
+_SNOWBALL_LOCK = threading.Lock()
+
+
 def _snowball(stemmer, word: str, lang: str) -> str:
-    """Snowball's stem. Dutch: a leading ge- that Snowball 3.x takes off is put back. It is taken off so that a past
-    participle meets its verb ("gemaakt" / "maak"), and that turns nouns into other words ("gezin", family, into "zin",
-    sense; "gerecht", dish, into "recht", right; "gezicht", face, into "zicht", view; "geboekt" into "boek", book)."""
-    stem_ = stemmer.stemWord(word)
+    """Snowball's stem, one word at a time (_SNOWBALL_LOCK). Dutch: a leading ge- that Snowball 3.x takes off is put
+    back. It is taken off so that a past participle meets its verb ("gemaakt" / "maak"), and that turns nouns into other
+    words ("gezin", family, into "zin", sense; "gerecht", dish, into "recht", right; "gezicht", face, into "zicht",
+    view; "geboekt" into "boek", book)."""
+    with _SNOWBALL_LOCK:
+        stem_ = stemmer.stemWord(word)
     if lang == "nl" and word.startswith("ge") and not stem_.startswith("ge") and len(word) > 4:
         return "ge" + stem_
     return stem_
@@ -1594,7 +1626,7 @@ def _keys(word: str, langs: tuple[str, ...], written: str = "", determined: bool
             keys |= _SLAVIC_STEMS[lang](word)[1]
     if "ar" in langs:
         if "ar" in _STEMMERS:
-            keys.add(fold(_STEMMERS["ar"].stemWord(word)))
+            keys.add(fold(_snowball(_STEMMERS["ar"], word, "ar")))
         match = _AR_CLITICS.match(word)
         cut = match.end() if match else 0
         if cut and len(word) - cut >= 3:

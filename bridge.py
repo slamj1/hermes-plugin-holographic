@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .entity_names import entity_key
 from .history import ChangedSince, DateRefused, EndedSince, normalize, parse_day
+from .screen import _secret_in
 from .text import _KW_MARK
 
 PROTOCOL, SIDE = "bridge/1", "hermes"
@@ -409,6 +410,14 @@ def _version_fingerprint(conn, key: bytes, row, live_keys: list[str]) -> str:
     return fingerprint(key, {**_revision(row, []), "status": status}, keys)
 
 
+def _holds_a_secret(revision: dict) -> bool:
+    """Whether a text field of the revision holds a password, a key or a token by the screen of today (the origin too:
+    the tools take three words there, another writer of the file may have put anything)."""
+    return any(_secret_in(text) for text in (revision["content"], revision["tags"] or "", revision["category"],
+                                             revision["origin"] or "",
+                                             *revision["keywords"], *revision["entities"]))
+
+
 def _export_fact(conn, key: bytes | None, fact_id: int, approvals: dict, rules: set, agreed: dict | None) -> dict:
     """One entry of `export` (7.2): the fact with its revision when it may be sent, or a status without text."""
     state, revision, keys = _fact_state(conn, fact_id, digests=True)
@@ -436,7 +445,10 @@ def _export_fact(conn, key: bytes | None, fact_id: int, approvals: dict, rules: 
         return {"fact_id": fact_id, "status": "newer_unapproved", "version_id": state["version_id"]}
     entry = {"fact_id": fact_id, "status": revision["status"], "version_id": state["version_id"], "fingerprint": fp,
              "core_fingerprint": core, "digest": digest(key, revision["content"])}
-    if approved:
+    if approved and _holds_a_secret(revision):  # stored before the screen knew it, or by another writer: approving a batch
+        # does not hand it over, and the receiver's screen would read it too late (7.2)
+        entry = {"fact_id": fact_id, "status": "screened", "version_id": state["version_id"]}
+    elif approved:
         entry["revision"] = revision
     elif an_end:
         entry |= {"valid_to": revision["valid_to"], "valid_to_exact": revision["valid_to_exact"]}
@@ -576,7 +588,7 @@ class BridgeMixin:
         A store the bridge never identified is left as it is."""
         if self._meta(STORE_ID) is None:
             return
-        if "purpose" in {r[1] for r in self._conn.execute("PRAGMA table_info(bridge_batches)")}:
+        if "purpose" in {r[1] for r in self.read("PRAGMA table_info(bridge_batches)")}:
             return
         with self._tx():
             self._bridge_tables()
@@ -1021,8 +1033,11 @@ class BridgeMixin:
     def _bridge_close(self, fact_id: int, revision: dict) -> None:
         """End *fact_id* as the revision ended (`add` or a change of an ended revision, 8.8)."""
         end = parse_day(revision.get("valid_to"), field="valid_to", today=self._today())
-        fact = self._one("SELECT * FROM facts WHERE fact_id = ?", (fact_id,))
-        self._end(fact, self._current_version(fact_id), end, bool(revision.get("valid_to_exact", True)))
+        cur = self._current_version(fact_id)
+        if cur["valid_from"] and end < cur["valid_from"]:  # the start kept here when the revision's is unknown
+            raise DateRefused("valid_to is before the target's start")
+        self._end(self._one("SELECT * FROM facts WHERE fact_id = ?", (fact_id,)), cur, end,
+                  bool(revision.get("valid_to_exact", True)))
 
     def _bridge_link(self, op: dict) -> tuple[str, int, int | None]:
         """`link` (8.3): names `target`, a fact here, as the copy; writes nothing but the receipt. The target must be
@@ -1109,10 +1124,12 @@ class BridgeMixin:
             return "changed_since", target, before
         if back["status"] != "ended" or self._one("SELECT 1 FROM facts WHERE fact_id = ?", (target,)) is None:
             text = back["content"]  # what becomes current again (undoing a resume ends the fact: no text comes back)
+            if self.forgotten_match(text) is not None:  # said again here as another fact, and forgotten
+                return "forgotten_here", target, before
             if self._one("SELECT 1 FROM facts WHERE content = ? AND fact_id != ?", (text, target)) \
                     or self._merged_head(text, target):
                 return "exists", target, before
-            if self._bridge_screen(text, None):
+            if self._bridge_screen(text, {"origin": back["src_origin"]}):  # the person's own words as when they came
                 return "screened", target, before
         from . import _write_problem
         self.revert_fact(target, screen=_write_problem)

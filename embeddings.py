@@ -84,6 +84,7 @@ RECALL_MARGIN = 1.0  # before a turn
 SEARCH_MARGIN = 0.5  # fact_store search: the agent asked, and judges what it gets
 # fact_store search beyond the words (Retriever.beyond_words): of the SEARCH_TOP_K facts closest in meaning, one is
 # shown when it is closer than the best the words found by SEARCH_BEAT_WORDS and stands out at least SEARCH_Z_FLOOR.
+# (With embedding_floor_admits and a floor, a list the words filled asks for no SEARCH_BEAT_WORDS: PR #249.)
 # Measured 2026-10-14 (issue #3): on a production store, questions sharing no word but a name 13/27 -> 18/27 and none
 # at all 3/12 -> 6/12 with the same noise on 30 questions that must find nothing (1); synthetic 59 -> 60 of 67
 # (text-embedding-3-small) and 63 -> 66 (gemini-embedding-001). Rank alone (top 3 into the pool) found as much but
@@ -139,9 +140,11 @@ def _facts(count: int) -> str:
 
 
 _RE_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
-_RE_KEY_PREFIX = re.compile(r"(?:sk|pk|rk)[-_]|AIza|gh[pousr]_|github_pat_|xox[abprs]-|glpat-|AKIA[0-9A-Z]{8}")
+_RE_KEY_PREFIX = re.compile(r"(?:sk|pk|rk)[-_]|AIza|gh[pousr]_|github_pat_|xox[abprs]-|glpat-|AKIA[0-9A-Z]{8}"
+                            r"|(?:hf|npm)_[A-Za-z0-9]{20,}")
 
 
+OPENAI_URL, OPENAI_KEY = "https://api.openai.com/v1", "OPENAI_API_KEY"
 KEY_ENV_NAME_ERROR = "embedding_key_env must be the name of an environment variable, not the key itself"
 
 
@@ -201,16 +204,28 @@ def _on(config: dict, key: str) -> bool:
     return value is True or str(value).strip().lower() in {"on", "true", "yes", "1"}
 
 
+def _is_openai(url: str) -> bool:
+    """https://api.openai.com itself: the one address OPENAI_API_KEY belongs to without being named for it."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme == "https" and parts.hostname == "api.openai.com" and parts.port in (None, 443)
+    except ValueError:
+        return False
+
+
 class Settings:
     """The plugin config's embedding_* keys, validated (see README, "Search by meaning")."""
 
-    __slots__ = ("url", "model", "key_env", "dimensions", "timeout", "min_score", "recall_facts", "weight", "space",
-                 "catch_up", "floor_admits")
+    __slots__ = ("url", "model", "key_env", "key_option", "dimensions", "timeout", "min_score", "recall_facts", "weight", "space",
+                 "catch_up", "floor_admits", "long_messages")
 
     def __init__(self, config: dict):
-        self.url = str(config.get("embedding_url") or "https://api.openai.com/v1").strip()
+        self.url = str(config.get("embedding_url") or OPENAI_URL).strip()
         self.model = str(config.get("embedding_model") or "text-embedding-3-small").strip()
-        self.key_env = str(config.get("embedding_key_env") or "OPENAI_API_KEY").strip()
+        # "" when no variable is named and the address is not OpenAI's: no key is sent then. The OpenAI key used to go
+        # to whatever embedding_url named, a local server on plain http too (2026-12-23)
+        self.key_env = str(config.get("embedding_key_env") or "").strip() or (OPENAI_KEY if _is_openai(self.url) else "")
+        self.key_option = "embedding_key_env"  # the option that names it, for messages; the spare and the reserve have their own
         self.dimensions = _number(config, "embedding_dimensions", None, 1, 65536, int)
         # under the core's bound on an external provider's prefetch (8 s), with room for the words
         self.timeout = _number(config, "embedding_timeout", 3.0, 0.5, 6.0)
@@ -227,6 +242,8 @@ class Settings:
         # a fact at or above the floor is offered on meaning alone and the z bar is not asked — for a model whose
         # similarities all sit high and close, where that bar is above even the fact asked for
         self.floor_admits = _on(config, "embedding_floor_admits")
+        # a message over 500 characters is compared sentence by sentence before a turn (Retriever.by_sentences)
+        self.long_messages = _on(config, "embedding_long_messages")
 
     @property
     def tag(self) -> str:
@@ -271,8 +288,11 @@ def _endpoint(url: str) -> tuple[str | None, bool, str]:
     try:
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "").lower()
+        parts.port  # noqa: B018 - raises ValueError when it is no port number
     except ValueError:
         return None, False, "embedding_url is not a valid address"
+    if "@" in parts.netloc:
+        return None, False, "embedding_url must not carry a user name or a password"
     if parts.scheme not in ("https", "http") or not host:
         return None, False, "embedding_url is not an http(s) address"
     local = _local(host)
@@ -414,6 +434,9 @@ class Embedder:
             return KEY_ENV_NAME_ERROR
         key = self._key()
         if not key and not self._local:
+            if not name:
+                return (f"{self.settings.key_option} is not set: name the variable that holds this address's key "
+                        f"({OPENAI_KEY} goes by itself only to https://api.openai.com)")
             return f"{self.settings.key_env} is not set"
         if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in key):
             return f"the value of {self.settings.key_env} has a space or a control character inside"
@@ -809,14 +832,19 @@ class Embedder:
 def spare_settings_from(config: dict, settings: Settings | None) -> Settings | None:
     """The spare endpoint (embedding_fallback_url, _model, _key_env), or None: not set, embeddings off, or the same
     address and model as the first. Everything else — dimensions, timeout, space — is the first endpoint's: the spare
-    serves the same vectors, and they are stored and compared under the first one's tag."""
+    serves the same vectors, and they are stored and compared under the first one's tag. The key's variable too, unless
+    it holds OpenAI's key (by its name, or by the first address): that one goes to OpenAI only."""
     url = str(config.get("embedding_fallback_url") or "").strip()
     if settings is None or not url:
         return None
+    # upper(): Windows reads a variable by its name in any case
+    first_key = ("" if settings.key_env.upper() == OPENAI_KEY or (_is_openai(settings.url) and not _is_openai(url))
+                 else settings.key_env)
     spare = Settings({**config, "embedding_url": url,
                       "embedding_model": str(config.get("embedding_fallback_model") or "").strip() or settings.model,
                       "embedding_key_env": str(config.get("embedding_fallback_key_env") or "").strip()
-                      or settings.key_env})
+                      or first_key})
+    spare.key_option = "embedding_fallback_key_env"
     return None if spare.tag == settings.tag else spare
 
 
@@ -881,12 +909,21 @@ class WithSpare:
                 logger.info("holographic: embeddings from the first endpoint again")
 
     def query(self, text: str):
+        return self._ask(lambda endpoint, left: endpoint.query(text, left))
+
+    def embed(self, texts: list[str]) -> list | None:
+        """Vectors of the parts of one message (at most BATCH: one request to each endpoint asked)."""
+        return self._ask(lambda endpoint, left: endpoint.embed(texts, left))
+
+    def _ask(self, call):
+        """call(endpoint, the seconds left or None for all of embedding_timeout): what a message needs, of the first
+        endpoint, then of the spare."""
         chosen = self._pick()
         if chosen is None:
             return None
         started = _now()
-        vector = chosen.query(text)
-        if vector is None and chosen is self.first and self.spare.usable():
+        answer = call(chosen, None)
+        if answer is None and chosen is self.first and self.spare.usable():
             # One embedding_timeout for both (review of #209): a fresh one for the spare let a recall wait twice as
             # long, past the time Hermes gives a provider's recall. A first endpoint that failed at once leaves the
             # spare nearly all of it; one that used it up leaves none, and the next message goes to the spare.
@@ -894,8 +931,8 @@ class WithSpare:
             if left < MIN_REQUEST_SECONDS:
                 return None
             self._mark(self.spare)
-            vector = self.spare.query(text, left)
-        return vector
+            answer = call(self.spare, left)
+        return answer
 
     def fact_batch(self, sizes: list[int], budget: float, probe: bool = True) -> int:
         chosen = self._pick() or self.first
@@ -930,6 +967,7 @@ def reserve_settings_from(config: dict, settings: Settings | None) -> Settings |
     reserve = Settings({**{key: config[key] for key in _RESERVE_SHARED if key in config}, "embedding_url": url,
                         "embedding_model": config.get("embedding_reserve_model"),
                         "embedding_key_env": config.get("embedding_reserve_key_env")})
+    reserve.key_option = "embedding_reserve_key_env"
     if reserve.tag == settings.tag:
         logger.warning("holographic: embedding_reserve_url and embedding_reserve_model name the first model at its "
                        "own address; no reserve")
@@ -1065,6 +1103,11 @@ class VectorIndex:
                                         "WHERE e.model = ? AND LENGTH(e.vector) > 0 LIMIT 1", (self.tag,)))
         except sqlite3.OperationalError:
             return False
+
+    def comparable(self) -> int:
+        """How many current facts have a vector of this model made from their present text."""
+        with self._lock:
+            return sum(1 for _, _, _, digest, made_from, size, _ in self._state() if made_from == digest and size > 0)
 
     def matrix(self, dim: int) -> tuple[list[int], object]:
         """(fact ids, their unit vectors as rows) of the current facts whose vector was made from their present text

@@ -18,7 +18,7 @@ from .entity_names import (  # noqa: F401 - re-exported: they lived here, and th
     _without_code, unusable_names)
 from .history import HISTORY_SCHEMA, VERSION_NAMES_TRIGGERS, HistoryMixin, NotFound, error_kind, parse_day
 from .experience import ExperienceMixin
-from .graph import GRAPH_SCHEMA, GraphMixin
+from .graph import EDGE_TRIGGER, GRAPH_SCHEMA, UNEDGE_TRIGGER, GraphMixin
 
 logger = logging.getLogger(__name__)
 
@@ -204,7 +204,7 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.default_trust, self.hrr_dim = _clamp_trust(default_trust), hrr_dim
         self._hrr_override: bool | None = None  # _hrr_available asks numpy on first use, not at open (#145156)
-        self.tz = tz  # local dates of the history (recorded_on, "today"); None = UTC
+        self.tz = tz  # local dates of the history (recorded_on, "today"); None = the machine's zone
         try:  # resolve() so symlinked/relative paths to the same file share ONE connection
             self._key = str(self.db_path.resolve())
         except OSError:
@@ -228,8 +228,11 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
                     self._init_db()
                     entry["ready"] = True
                 if migrate and not entry["migrated"]:
-                    self._migrate()
-                    entry["migrated"] = True
+                    try:
+                        self._migrate()
+                    except BaseException:
+                        entry["migrated"] = False
+                        raise
                     self._maybe_rebuild_entities()
                     self.scrub()  # a forget whose file rewrite was blocked last time
                 elif migrate:
@@ -279,6 +282,13 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
         self._conn.executescript(HISTORY_SCHEMA + _EMBEDDINGS_SCHEMA + _RESERVE_SCHEMA + _ENTITY_SCHEMA + GRAPH_SCHEMA
                                  + VERSION_NAMES_TRIGGERS)
         with self._tx():
+            # 0.27.0-0.55.0 looked at every edge of a name for each link that went, and made every pair of a fact again
+            # for each name linked; IF NOT EXISTS leaves theirs in place
+            for name, sql, new in (("trg_fact_entities_unedge", UNEDGE_TRIGGER, "OLD.fact_id"),
+                                   ("trg_fact_entities_edge", EDGE_TRIGGER, "NEW.entity_id")):
+                if new not in self._one("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,))["sql"]:
+                    self._conn.execute(f"DROP TRIGGER {name}")
+                    self._conn.execute(sql)
             if "source" not in {r[1] for r in self._conn.execute("PRAGMA table_info(entity_aliases)")}:
                 # 0.16.0. 'legacy': written before, or by an older release since; nothing says whether someone gave it
                 self._conn.execute("ALTER TABLE entity_aliases ADD COLUMN source TEXT DEFAULT 'legacy'")
@@ -314,6 +324,9 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
             self._rekey_entities()
             self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_key ON entities(name_key) WHERE name_key IS NOT NULL")
             self._sync_hrr_dim()
+            # Every table is here: a fact erased below (forgotten, its row left in the file) takes its aliases and
+            # vectors with it as in a migrated store (review 2026-12-22). __init__ takes the mark back on a failure.
+            self._entry["migrated"] = True
             self._migrate_history()
             self._migrate_graph()  # 0.27.0: edges for a store written before entity_relations existed
             self._bump()
@@ -378,11 +391,17 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
         self._set_meta("hrr_dim", str(self.hrr_dim))
 
     def _one(self, sql: str, params=()):
-        return self._conn.execute(sql, params).fetchone()
+        """The first row of a read, under the store lock like read(): recall asks through it outside any transaction
+        (history_ready), and two turns at once in one statement of the shared connection failed with SQLITE_MISUSE
+        (0.59.8). The lock is re-entrant, so a write asks through it too."""
+        with self._lock:
+            return self._conn.execute(sql, params).fetchone()
 
     def _write(self, sql: str, params=()) -> sqlite3.Cursor:
-        """One write statement: autocommitted on its own, or part of the enclosing _tx()."""
-        return self._conn.execute(sql, params)
+        """One write statement: autocommitted on its own, or part of the enclosing _tx(). Under the store lock, so that
+        it never joins a transaction another thread has open."""
+        with self._lock:
+            return self._conn.execute(sql, params)
 
     @contextlib.contextmanager
     def _tx(self):
@@ -715,9 +734,11 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
             return max(cur.rowcount, 0)
 
     def add_retrieval_counts(self, counts: dict) -> bool:
-        """Add buffered recall counts ({fact_id: n}) in one transaction without waiting on another process's write
-        lock (busy timeout 0 for this write only). False when the database was busy: the caller keeps the counts."""
-        rows = [(int(n), int(i)) for i, n in counts.items()
+        """Add buffered recall counts ({fact_id: n}, or {fact_id: (n, the text shown)}: counted only while the fact
+        still says it) in one transaction without waiting on another process's write lock (busy timeout 0 for this
+        write only). False when the database was busy: the caller keeps the counts."""
+        given = {i: n if isinstance(n, tuple) else (n, None) for i, n in counts.items()}
+        rows = [(int(n), int(i), text) for i, (n, text) in given.items()
                 if isinstance(i, int) and not isinstance(i, bool) and isinstance(n, int) and n > 0]
         if not rows:
             return True
@@ -728,7 +749,8 @@ class MemoryStore(EntityMixin, GraphMixin, HistoryMixin, ExperienceMixin, Bridge
             try:
                 before = self._conn.total_changes
                 with self._tx():
-                    self._conn.executemany("UPDATE facts SET retrieval_count = retrieval_count + ? WHERE fact_id = ?", rows)
+                    self._conn.executemany("UPDATE facts SET retrieval_count = retrieval_count + ? WHERE fact_id = ? "
+                                           "AND content = COALESCE(?, content)", rows)
                 self._entry["counted"] = self._entry.get("counted", 0) + self._conn.total_changes - before
                 return True
             except sqlite3.OperationalError as exc:

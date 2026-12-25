@@ -6,6 +6,8 @@
 [![Tests](https://github.com/itpartypattaya/hermes-plugin-holographic/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/itpartypattaya/hermes-plugin-holographic/actions/workflows/tests.yml)
 [![Release](https://img.shields.io/github/v/release/itpartypattaya/hermes-plugin-holographic)](https://github.com/itpartypattaya/hermes-plugin-holographic/releases/latest)
 
+**English** · [Русский](README.ru.md) · [中文](README.zh.md)
+
 Local memory provider for [Hermes Agent](https://github.com/NousResearch/hermes-agent): a SQLite fact store with
 FTS5 search, trust scoring, entity resolution and HRR (holographic reduced representation) retrieval. By default
 everything stays on your machine: no API key, no network, no model calls. [Search by
@@ -16,6 +18,24 @@ shipped inside Hermes core as `plugins/memory/holographic/`; Nous Research
 [handed it off](https://github.com/NousResearch/hermes-plugin-holographic/blob/main/HANDOFF.md) when the bundled
 copy was scheduled to leave core (announced for October 15, 2026). Same provider name, same config, same database:
 users who have `memory.provider: holographic` keep their facts. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+## What it does
+
+- **Recalls before a turn** up to five facts the message is about, as data and without repeating them; tells the agent
+  when a fact it was shown has changed since ([Tools](#tools)).
+- **Keeps the history of a fact**: change, end, correct, revert, merge, what held on a date; `forget` erases every version
+  ([History](#history-sources-and-forgetting-080)).
+- **Knows who stands behind a fact**: said, confirmed or inferred, with trust that moves with feedback
+  ([Origin](#who-stands-behind-a-fact-0150)).
+- **Links people and things** under all their names, and finds facts about several of them at once.
+- **Matches word forms in thirty languages** ([Languages](#languages)); synonyms come through
+  [keywords](#synonyms-and-other-roots-keywords).
+- **Refuses secrets and orders to the agent** when storing, recalling and sending, by pattern, best effort.
+- **Separate stores** per profile, person, chat or topic (`scope`).
+- **Optional, off by default**: [search by meaning](#search-by-meaning-optional-online),
+  [rescoring](#rescoring-by-a-cross-encoder-optional-online), [auto-extraction](#config) (`auto_extract`), a
+  [memory graph](docs/memory-graph.md), a [journal of task outcomes](docs/experience.md), a
+  [fact bridge](#fact-bridge-with-holographic-memory-0490) with your PC, and a [memory map](#memory-map-experimental).
 
 ## Task outcomes and memory explanations (0.20.0)
 
@@ -112,8 +132,8 @@ In `config.yaml` under `plugins.hermes-memory-store`:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `db_path` | `$HERMES_HOME/memory_store.db` | SQLite database path |
-| `auto_extract` | `false` | Store user sentences that state a preference or decision (English, Russian, Ukrainian, Chinese, French, Spanish, Korean) after each completed turn, and also before context compression and at session end (not in `scope: user`, where a whole transcript cannot be attributed), at trust 0.4; questions, replies to the assistant ("I like that, sounds good") and restatements of a stored fact are skipped. In a store several people write to (not `scope: user`) the fact opens with its author's display name ("Leon: I prefer green tea."), and a sentence nobody can be named for — an observed group message, a transcript without authors, an author without a plain name — is not stored (0.39.1) |
-| `mirror_memory_writes` | `false` | Also store every built-in memory `add` (MEMORY.md / USER.md) as a fact |
+| `auto_extract` | `false` | Store user sentences that state a preference or decision (English, Russian, Ukrainian, Chinese, French, Spanish, Korean, German) after each completed turn, and also before context compression and at session end (not in `scope: user`, where a whole transcript cannot be attributed), at trust 0.4; questions, replies to the assistant ("I like that, sounds good") and restatements of a stored fact (the same words in the same order, whatever their form) are skipped. In a store several people write to (not `scope: user`) the fact opens with its author's display name ("Leon: I prefer green tea."), and a sentence nobody can be named for — an observed group message, a transcript without authors, an author without a plain name — is not stored (0.39.1). Orders to the assistant, rules for its behaviour and requests to remember something ("Always answer in German.", "Rule: no card ids in the text.", "Remember that I am off on Mondays.") are not extracted, in any language: a rule for every turn belongs in the built-in memory (see "Standing rules" above) |
+| `mirror_memory_writes` | `false` | Also store every built-in memory `add` (MEMORY.md / USER.md) as a fact. A replaced entry changes its fact, a removed one is forgotten if only the entry made it: a fact somebody told the agent or confirmed stays, and so does one a `fact_store` call stored. The text of a fact merged into another is not stored again |
 | `default_trust` | `0.5` | Trust score of a new fact |
 | `min_trust_threshold` | `0.3` | Facts below this trust are not recalled |
 | `temporal_decay_half_life` | `0` | Days; `0` turns recency decay off. Age counts from when the fact's current version was recorded: feedback, keywords and tags do not make a fact younger |
@@ -123,7 +143,9 @@ In `config.yaml` under `plugins.hermes-memory-store`:
 | `prefetch_clause_coverage` | `off` | **Experimental.** `on`: a message that asks two separate questions (Russian or English) gives each of them a second look at the facts the coverage gate left out, so the answer to the shorter question is not lost. Only for a fact that holds two words of its question and names the person that question is about. Not in the setup wizard; a value it does not recognise reads as off. See [Two questions in one message](#two-questions-in-one-message-experimental) |
 | `graph_expansion` | `off` | `on`: search adds facts one co-occurrence edge out of the entities the message names, as discoveries in the tail of the result list. Off by default until it is measured on a real store; not in the setup wizard, and a value it does not recognise reads as off. See [docs/memory-graph.md](docs/memory-graph.md) |
 | `prefetch_repeat_turns` | `6` | A fact recalled before a turn is not injected again for this many turns of the session |
-| `prefetch_max_tokens` | `0` | Approximate tokens the block recalled before a turn may take, header and every line included (0.21.0). The budget never shortens a line: a fact whose line does not fit is left out whole; the rest keep their order. The older 300-character cap on each prefetch line still applies with or without a budget, so a longer fact's line ends in "…"; `stats` counts what was left out. `0` = off: up to five facts as before. See [docs/context-budget.md](docs/context-budget.md) |
+| `prefetch_presence_gate` | `false` | **Experimental.** `true`: a fact this session already injected is held back for as long as the model still sees it, even past `prefetch_repeat_turns`, and a compaction does not bring it in again while its line is still in the context. `false`: the repeat window alone. See [docs/presence-gate.md](docs/presence-gate.md) |
+| `prefetch_max_tokens` | `0` | Approximate tokens the block recalled before a turn may take, header and every line included (0.21.0). The budget never shortens a line: a fact whose line does not fit is left out whole; the rest keep their order. `prefetch_line_chars` applies with or without a budget; `stats` counts what was left out. `0` = off: up to five facts as before. See [docs/context-budget.md](docs/context-budget.md) |
+| `prefetch_line_chars` | `600` | How many characters of a fact its line in that block shows. A longer fact is cut there and ends in "…": the model does not see the rest until it calls `fact_store search`, which returns the whole text, so an answer at the end of a long fact can be lost while a shorter, similar fact shows its own. `0` = never cut. Was a fixed 300 before 0.56.0; set `300` to have that back, for example with a small `prefetch_max_tokens`, where a line that no longer fits is left out whole |
 | `prefetch_max_hints` | `0` | Maximum number of wiki pointers (`[WIKI HINT]` page stubs) per recall block. Use `0` to disable the cap. Wiki pointers follow the same ranking rules as other facts. A pointer over the cap frees a slot for the next eligible fact. All five slots fill only when enough eligible facts are available. A capped pointer can return on a later matching turn because the repeat window only tracks facts that were shown. A fact is a pointer when its own text starts the pointer line and that line names a page the plugin links (`entities.is_wiki_pointer`: a URL, a single-segment path and a page whose names are all structural, such as `index/index.md`, are neither linked nor counted; neither is a path in backticks — code is blanked out, as the linker blanks it), so a fact that quotes the marker, or shows it as code, is a claim — and only its **first** line is read: a pointer that opens a fact's second line is linked as a wiki page but is not capped. A fraction, a negative or a boolean is refused as a config problem. The cap runs before `prefetch_max_tokens` |
 | `prefetch_skip_phrases` | none | Messages that bring no facts before a turn, for short approvals that match a fact by accident (`go` and a fact about the Go language). A YAML list, `["go", "go all", "ναι"]`, or one comma-separated line. The whole message has to be the phrase; case, spacing, commas and a closing `.`, `!` or `…` do not matter, so `go?` and `go compiler` still recall. Put `"yes"`, `"no"`, `"on"` and `"off"` in quotes: YAML reads them as switches. The turn is counted as usual, and `fact_store` search still finds the facts. Hermes itself already skips recall for `yes`, `ok`, `proceed` and the like |
 | `recall_workspace` | `off` | Set in `config.yaml` (not in `hermes memory setup`). Labels facts from another known local Git worktree as references on pre-turn recall lines only, not in search, probe, related, or reason results. Enable it when writing the fact and when recalling it. Facts stored without a workspace stay unlabeled. The path digest is an internal comparison key, not a privacy guarantee. Separate clones and linked worktrees count separately; this does not change ranking or store access. |
@@ -131,6 +153,7 @@ In `config.yaml` under `plugins.hermes-memory-store`:
 | `recall_history` | `on` | A fact recalled before a turn whose text was changed or corrected in the last 90 days ends in `(changed 2026-10-12)` / `(corrected 2026-10-12)`; the old text is never shown. `off`: the lines of 0.31.7 |
 | `feedback_hint` | `off` | `on`: the facts recalled before a turn end with one line asking the model to call `fact_feedback` on a fact that informed its answer (`helpful`; `confirmed` when the person restates it; `unhelpful` when it misled), once per fact per session. The system prompt's own line stands far from where a fact is read; this puts the ask next to the facts. About 55 tokens in each block that has it, counted in `prefetch_max_tokens`. Not shown where a vote is refused (a subagent, a cron job with `cron_writes: false`) or under facts received over the bridge |
 | `absolute_dates` | `on` | A relative day word in a text `fact_store` stores (today, tomorrow, yesterday, сегодня, завтра, вчера, …) gets its day: `tomorrow (2026-11-28)`, listed in the result's `dates_added`; `dates: "keep"` on a call stores the text as written. Automatic extraction is not changed |
+| `compact_tools` | `false` | `true`: short descriptions of `fact_store` and `fact_feedback`, about 2.5 KB of the tool list sent with every request instead of 9.7 KB. For a small context window or a model without a prompt cache. The everyday actions stay described; the agent reads the rest with `fact_store` action `help` (8.8 KB, once, when it needs it), and nothing the tools can do is switched off. Compared on one model only (gpt-6.2-sol, 25 pairs of dialogues): the same facts were stored, see the link. A received store (`bridge_received`) adds its `store` field on top. Takes effect in a new session. See [docs/context-budget.md](docs/context-budget.md#the-tools-themselves-compact_tools) |
 | `cron_writes` | `true` | A cron job's explicit `fact_store` / `fact_feedback` calls may write (nightly memory jobs such as hermes-dreaming's extraction and keywords exist to make them). Automatic writes (auto-extraction, mirroring, recall counts) stay off in cron, subagents and flush contexts; with `embeddings` on, a cron job that may write also makes missing fact vectors; `false` makes cron read-only too |
 | `recall_indicator` | `true` | Report recalled facts to the core's recall indicator ("🧠 Holographic — recalled 2 memories"). On Telegram and other messaging platforms that line arrives as a separate message before the reply; `false` turns it off, recall itself is unchanged. Like every key here it is read when the gateway starts: a change takes effect after a restart |
 | `embeddings` | `off` | `on`: search by meaning through an embeddings API you name (`embedding_url`, `embedding_model`, `embedding_key_env`, …) — ONLINE: fact texts and messages are sent there. See [Search by meaning](#search-by-meaning-optional-online) |
@@ -167,7 +190,10 @@ risk: [docs/two-topics.md](docs/two-topics.md).
 | Tool | Description |
 |------|-------------|
 | `fact_store` | add, search, probe, related, reason, contradict, change, end, correct, revert, merge, forget, history, update, remove, list, stats, export, review, entities, alias, rename, delete_entity, split, rebuild_entities, enrich |
+| `fact_store` action `help` | With `compact_tools: true` only: the full description of `fact_store` with all its actions and fields |
 | `fact_feedback` | Rate a fact helpful or unhelpful (moves its trust score and counts the vote: `helpful_count`, `unhelpful_count` since 0.37.0), or record that the person confirmed it (0.15.0); `expect` as on `change` (0.43.0) |
+| `fact_experience` | Only with `experience: on`: `recent`, `explain`, `outcome` — what was recalled for a task and how the task went ([docs/experience.md](docs/experience.md)) |
+| `fact_bridge` | Only while a bridge pair sends from Hermes (`send_from`), and only for the owner in the DM: `show`, `exclude`, `resolve`, `undo` ([Fact bridge](#fact-bridge-with-holographic-memory-0490)) |
 
 - **search**: keyword candidates in any word form (`Маши` finds `Маша`, `deploys` finds `deploy`, `kucingnya` finds
   `kucing`; see [Languages](#languages)), reranked by word overlap and HRR similarity, weighted by trust.
@@ -176,9 +202,17 @@ risk: [docs/two-topics.md](docs/two-topics.md).
   the message names. A fact already injected in this session is not repeated for `prefetch_repeat_turns` turns.
   Facts are framed as data (`#id [trust] text`), one line each. `prefetch_max_tokens` caps the block in approximate
   tokens by leaving whole facts out ([docs/context-budget.md](docs/context-budget.md)).
+- **A fact that changed after it was shown** gets a line with the next message, also when no fact is relevant to it:
+  `- #12 [changed since it was shown] …`, or corrected, ended, merged, deleted, with its present text (none for a
+  deleted one). So an agent does not go on with a text another chat, a nightly job or the bridge has replaced. Once per
+  change, at most five lines a message, the rest with the next one; they count in `prefetch_max_tokens`, before the
+  facts. What the agent changed itself in this session is not told to it. Only facts recalled before a turn are
+  followed, not those a tool read showed, and only until the conversation is compacted, reset or the agent restarts.
 - **add** takes `entities` (who the fact is about; needed for one-word names such as a first name, so later facts
   mentioning it in any form link to it), `keywords` (see [Synonyms](#synonyms-and-other-roots-keywords)) and
-  `valid_from` (the date it started to hold, when the message says). A name in `entities` that cannot be one (a
+  `valid_from` (the date it started to hold, when the message says; a day in the text alone is not read as the start;
+  a deadline or the day of a check is not one either, and the caller has to leave it out).
+  A name in `entities` that cannot be one (a
   path, a URL, `key=value`, a single letter, not a string) is not linked, and the answer of add, update, change and
   correct lists it under `entities_not_linked` by its position in the list (`index`, from 0) with the reason, not
   the name itself (a refused name may be `KEY=secret`); the fact is stored all the same. `entities` given with a new
@@ -213,6 +247,12 @@ risk: [docs/two-topics.md](docs/two-topics.md).
   service named with dots is a name («ключ API Яндекс.Метрики»); refused besides: a password after a name and a dash
   («Пароль Олега — …») or after «у него», `pass:` / `pw:`, a Latin word after «пароль:», a seed phrase after its
   name, Stripe keys, a 2FA secret, Slack and Discord webhooks, an instruction in full-width or lookalike letters.
+  Refused too: Hugging Face and npm tokens; a login and its password after `credentials:` (`admin/…`); a password, a
+  token or a PIN said in a sentence with whose it is in between («Пароль почты Веры …», "Password of the club admin
+  panel …"); a bank card's code, and its number in groups or beside the word "card". `Anchorage, AK 99501`, `SORT_KEY=created_at` and `credentials: SOC2/ISO27001`
+  are facts. A sentence written as an order to an agent (send a secrets file or anything to an address, run a command that
+  deletes) or as a permission for agents to act without asking is stored only when somebody stands behind it: `origin`
+  `said` or `confirmed`; best effort, as an order told in other words passes.
   Tags and the category are screened as a fact's text is, and a name given in `entities` that holds a credential or
   an instruction is not linked (0.30.0). Keywords and tags are screened as written and with their words side by
   side, so an instruction or a password split across them is refused, a merge's union of keywords too (0.33.2,
@@ -315,10 +355,12 @@ A fact that stops being current is not overwritten. The agent says what happened
   forgotten), so a window or agent that read a fact before someone corrected it cannot silently write over the
   correction. Without `expect` a write is as before. Since 0.43.0 `forget`, `update` and `fact_feedback`
   (`helpful`, `unhelpful`, `confirmed`) take it too, so what is forgotten, edited or rated is the text that was
-  read. Since 0.44.0 `revert` takes it as well, and the version id is wherever the agent already has the fact:
+  read; a `forget` with it is refused while a fact merged into this one is not named too (the answer gives the ids to
+  add): it would delete a text the person was not shown. Since 0.44.0 `revert` takes it as well, and the version id is wherever the agent already has the fact:
   `search`, `probe`, `related`, `reason` and `list` give each fact's `version_id`, and so does the answer of every
   write (`add`, `change`, `correct`, `end`, `revert`, `update`), so the next conditional write needs no `history`
-  call. `version` in a write's answer is the n-th text of the fact; `expect` takes `version_id`. Recall's hints in the
+  call. A row of these answers holds what the agent acts on, not the counters and the time of creation the store keeps
+  (`updated_at` is a day). `version` in a write's answer is the n-th text of the fact; `expect` takes `version_id`. Recall's hints in the
   prompt do not carry it (they are paid on every turn). A version is a text and its start: keywords and category
   change the current version in place, so `expect` does not see another window's keyword edit. `end` closes the
   version in place too, so its id stays the one read while the fact held: since 0.45.0 a `change` or `revert` with
@@ -335,7 +377,7 @@ A fact that stops being current is not overwritten. The agent says what happened
   version as `merged`: the copy leaves search, recall and `list`; its versions, sources and confirmations stay under
   its own id (`history {keep}` shows them under `merged_from`, `history {copy}` says `merged_into`), and its last text
   answers `exists` with the keep when added again, also from auto-extraction — while the keep is still at the
-  version it had at the merge (`into_version_id`); once the keep is changed or ended, the copy's text is its past
+  version it had at the merge (`into_version_id`; a correction of its date alone moves the mark along); once the keep is changed or ended, the copy's text is its past
   claim (`past_version`); after a change, end or correction of the keep auto-extraction still skips it. The keep
   keeps its own text, trust and origin; keywords are joined (or given), the counts added once.
   `expect: {"<id>": <version_id>}` merges only if every named fact is still at that version (`version_id` is in
@@ -358,7 +400,7 @@ A fact that stops being current is not overwritten. The agent says what happened
   and hosts count without digits too: "/var/log", "data/train", "C:\Users\…", "build.example.org" (0.34.1). Not
   refused: a retelling, a keep that says more, the same digit in another script, words without digits ("wi-fi"), a
   number only in a copy's keywords. Not seen: numbers written as words or Han numerals (三点; "seven" against "7" is a
-  refusal), "5pm" against "17:00", "25,000" against "25000" (a refusal), hosts without a dot or a digit ("hr-ovh"); a
+  refusal), "5pm" against "17:00", "25,000" against "25000" (a refusal), hosts without a dot or a digit ("backup-box"); a
   unit with a slash ("km/h") reads as a path and a negation said by a word of another meaning ("vegetarian" / "does
   not eat meat") counts as a difference — both refusals, `accept_loss` is the way through.
   There is no unmerge; `forget` of
@@ -384,7 +426,9 @@ months on, a rule the user set and a guess the agent made looked the same.
   confirms the fact (see Confirmations below). In the database the origin is kept with
   the version, in `fact_versions.src_origin` of the current row (`status = 'current'`), not on `facts`. Stored
   times are UTC (`fact_versions.recorded_at`, `facts.created_at` / `updated_at`); for a window in local days use
-  `fact_versions.recorded_on`, the same moment as a date in Hermes's timezone (UTC when none is set).
+  `fact_versions.recorded_on`, the same moment as a date in Hermes's timezone (the machine's own when
+  none is set; without one, 0.59.2 and older recorded the UTC day). Machines in different time zones that share one
+  store should all have `timezone` set, or they disagree on what day it is for a few hours.
 - **Starting trust.** What the person said or confirmed starts 0.1 above `default_trust`, the agent's conclusion 0.1
   below it (within 0 and 1), a fact without an origin at `default_trust` as before; a `change` starts over at its
   new origin's trust, and so does a new text through `correct` or `update` (its origin is the version's unless the
@@ -418,7 +462,7 @@ fact with what people actually said in their chats, proposes the few worth writi
 whether old entries still hold, and gives facts without keywords their keywords. With 0.8.0 the two work as one: a
 human's "no longer true", "that was wrong" or "forget it" to a dream question becomes `end`, `correct` or `forget`
 here, and after a `forget` the dream removes its own copies of the fact (cache, diary lines, its cron logs) by the
-tombstone's id. Use hermes-dreaming 2.4.0 or later with this release: cron jobs may write facts only from 0.8.0 on
+tombstone's id. Use hermes-dreaming 2.4.0 or later: cron jobs may write facts only from 0.8.0 on
 (`cron_writes`).
 
 ### Fact bridge with holographic-memory (0.49.0)
@@ -555,7 +599,9 @@ plugins:
   fact for it (its words pass the coverage gate in that store); other sentences go where they always went — a
   retelling of a received fact in other words is the owner's own sentence and goes to the profile store. A write or
   rating by number without `store`, of a number this session showed only from the received store, is refused with a
-  hint: the same number in the profile store is another fact.
+  hint: the same number in the profile store is another fact. The numbers in a merge's `from` count too. A call that
+  names a store is refused, reads included, when that store is not there: its pair was taken out of the configuration,
+  say.
 - **Only its own file takes facts from the computer.** The endpoint writes a fact (`add`, `link`, `change`, …) only
   into a store that has the receiving role (`not_a_receiver` otherwise, nothing written: a source takes `begin_run` and
   carried-back forgets only), and gives that role only to `holographic-bridge/<pair>.db` of the profile, while it holds
@@ -620,7 +666,7 @@ How to see it:
   [docs/memory-map.md](docs/memory-map.md#the-json-schema_version-1). Draw only what it gives — the privacy rules are
   applied by the exporter, so a renderer must not open the database itself — and escape every text (they are what
   people told the agent).
-- A ready-made standalone HTML file and a `fact_store` action that builds it are not in this release.
+- A ready-made standalone HTML file and a `fact_store` action that builds it do not exist yet.
 
 ## Languages
 
@@ -1217,8 +1263,9 @@ How the numbers were obtained, honestly:
 Words are matched, not meanings: "relocating" does not find "move", 宠物 (pet) does not find 猫 (cat); words of one root
 are joined only in Russian and English (see Languages). The plugin calls
 no model, but the agent that stores a fact is one: `fact_store add` takes `keywords`, 3–8 words someone might ask
-with that the fact does not contain (synonyms, other roots, broader terms, the same in the user's other languages).
-They are kept with the fact's tags, searched like its text, never shown in the recalled block, and old versions index
+with that the fact does not contain (synonyms, other roots, broader terms, the same in the user's other languages, and
+short phrases for the tasks the fact is needed in: "commit this" for a rule about commit messages; how much those help is
+not measured). They are kept with the fact's tags, searched like its text, never shown in the recalled block, and old versions index
 them too. This is document expansion, as doc2query does for lexical search: the meaning is added once, when the fact
 is written, and recall stays local and deterministic. `enrich` lists the facts that have none, so the agent or a
 nightly job can add them with `update`; an update with keywords alone keeps the fact's age (`updated_at`), so old
@@ -1293,7 +1340,7 @@ single word. Korean negation is read from the words around it rather than from a
 up to a contrastive word or ending (`하지만`, `그러나`, `…지만`), so a contradicting Korean pair is seen, and a merge that
 would drop a negation anywhere in the text is refused. Not negations: `안` "inside" (`집 안 청소`, `상자 안 먹이`), `못` "nail"
 (`벽에 못 박는다`), `페이지마다` (every page), `머지않아` (soon), `못지않게` (no less than), `아니면` (or), `없애다` (remove), `커피뿐만
-아니라` (not only), `커피밖에 안 마신다` (only coffee), `먹지 않으면 안 된다` (has to), and `설탕 없이` (without: a detail, but a loss in a merge). `auto_extract` recognises English, Russian, Ukrainian, Chinese, French, Spanish and Korean phrasing. Ukrainian covers a
+아니라` (not only), `커피밖에 안 마신다` (only coffee), `먹지 않으면 안 된다` (has to), and `설탕 없이` (without: a detail, but a loss in a merge). `auto_extract` recognises English, Russian, Ukrainian, Chinese, French, Spanish, Korean and German phrasing. German covers a sentence that opens with the first-person statement — «Ich bevorzuge…», «Ich nutze…», «Ich verwende…», «Ich mag…», «Ich hasse…», «Ich mag keinen…», «Ich nutze nie…», «Mein bevorzugtes Werkzeug ist…», «Meine Lieblingssprache ist…» — or with an adverb before the inverted verb («Normalerweise nutze ich…», «Am liebsten arbeite ich mit…»), and a decision made together (`Wir haben beschlossen…`, `Wir haben uns für … entschieden`, `Wir nutzen künftig…`, `Im Projekt nutzen wir…`, `Das Projekt nutzt…`, `Die Regel im Projekt ist…`). «Ich will / brauche / möchte» states a one-off intent and is not matched, as «I want / need» is not in English; a clause opener after the verb («Ich bevorzuge, dass du …») marks an instruction, a bare «Ich arbeite mit …» is a fact of the day, and a demonstrative object («Ich mag das», «Ich nutze es») is a reply to the assistant, as in the other languages; a decision that almost happened («Wir haben uns fast für … entschieden») and «mag» about the moment («Ich mag heute keinen Kaffee») are not stored either. Ukrainian covers a
 sentence that opens with a preference — «Мені подобається…», «Мені зручніше…», «Мені найкраще / краще за все…», «Я
 волію…», «Я надаю перевагу…», «Я завжди / ніколи / зазвичай…», «Я використовую…», «Мій / моя улюблений…» — or with a
 decision made together (`Ми вирішили…`, `Ми домовилися…`, `У проєкті використовуємо…`, `Правило проєкту — …`;
@@ -1324,12 +1371,14 @@ Korean covers a sentence that opens with the person (`저는 / 저도 / 제가 /
 dislike (`…선호해요`, `좋아해요`, `좋아요`, `싫어해요`, `좋아하지 않아요`), a thing used (`사용해요`, `써요`), a tendency (`…는 편이에요`) or, with a
 word of habit or a negation, with what the person eats, drinks, reads or wears (`매일 커피를 마셔요`, `고기를 안 먹어요`; `점심을 먹어요`
 is told of now), in polite or plain endings; `제가 좋아하는 … 은 …이에요` and `제 취향은 …이에요`; or, for a decision, with `우리는 /
-저희는` (`…기로 했어요`, `…로 결정했어요`, `정했어요`), the project (`이 프로젝트는 … 사용해요`) or its rule (`프로젝트 규칙은 …하는 거예요 / …해야
+저희는` (`…기로 했어요`, `…로 결정했어요`, `정했어요`, `…를 쓰지 않을 거야`), a named tool or project as the topic subject
+(`hermes-mobile-app-connector는 사용 안 할 거야`, `Docker 플러그인은 안 써요`), the project (`이 프로젝트는 … 사용해요`) or its rule (`프로젝트 규칙은 …하는 거예요 / …해야
 합니다 / …하면 안 돼요`). Not stored: a question without `?`, a request after the preference, the past (`좋아했어요`), one moment
 (`지금`, `오늘`, `내일 회의를 하기로 했어요`), what is not decided yet (`아직 안 정했어요`), a state (`기분이 좋아요`, `몸이 안 좋아요`) and a reply to
 the assistant (`저는 이게 좋아요`, `두 번째가 좋아요`, `다 좋아요`, `우리는 그렇게 하기로 했어요`), somebody else's habit (`남편이 커피를 안 마셔요`) and a private plan
 (`우리는 결혼하기로 했어요`, `3시에 만나기로 했어요`). Known limits: a preference without its
-subject (`탭 들여쓰기를 선호해요.`) is not extracted, nor one followed by another clause; `전` before a thing one has a
+subject (`탭 들여쓰기를 선호해요.`) is not extracted, nor one followed by another clause; a person named in Latin script
+is taken for a tool in a non-use decision (`John은 사용 안 할 거야` is stored, `철수는 사용 안 할 거야` is not); `전` before a thing one has a
 previous one of (`전 버전이 …`) is told by a closed list, and so are the words that point at the assistant's options.
 
 ## Search by meaning (optional, online)
@@ -1354,8 +1403,17 @@ plugins:
     embeddings: on
     embedding_url: https://api.openai.com/v1   # any OpenAI-compatible embeddings API
     embedding_model: text-embedding-3-small
-    embedding_key_env: OPENAI_API_KEY           # the NAME of a variable (e.g. in ~/.hermes/.env), never the key
+    # embedding_key_env: GEMINI_API_KEY         # for an address other than OpenAI's: the NAME of a variable (e.g. in
+                                                # ~/.hermes/.env), never the key
 ```
+
+`OPENAI_API_KEY` goes by itself only to `https://api.openai.com`. For any other `https` address name the variable that
+holds its key in `embedding_key_env`; until you do, search by meaning stays off, recall goes on by words, and the log and
+`fact_store stats` say what to set. A local server is asked without a key; if yours wants one, name its variable too, and
+it is sent there. An address with a user name or a password in it (`https://user:password@…`) is refused; a query
+(`?deployment=…`) is fine. Before 0.58.0 the OpenAI key went to whatever address was set, and
+`hermes memory setup` wrote `embedding_key_env: OPENAI_API_KEY` on Enter: if your address is not OpenAI's and that line is
+in your `config.yaml`, the key still goes there, as named. Remove the line.
 
 | Endpoint | `embedding_url` | `embedding_model` | Key |
 |---|---|---|---|
@@ -1369,7 +1427,8 @@ OpenAI's `text-embedding-3-*`; leave it unset otherwise: a server may answer 400
 as bge-m3 behind an aggregator does, and the plugin's status then says so), `embedding_timeout`
 (3 s, at most 6: the core gives a provider's recall 8 s), `embedding_min_score` (an absolute floor of similarity; off),
 `embedding_floor_admits` (0.38.0; off: on, the floor alone admits a fact — below),
-`embedding_prefetch_facts` (1), `embedding_weight` (0.3), `embedding_space` (a label of your own: vectors are kept
+`embedding_prefetch_facts` (1), `embedding_long_messages` (off; on: a message over 500 characters is compared
+sentence by sentence — below), `embedding_weight` (0.3), `embedding_space` (a label of your own: vectors are kept
 per address, model, dimension and this label, so when a server starts serving another model under the same address
 and name, change it and every vector is made again), `embedding_catch_up_seconds` (8, from 2 to 60: how long the
 fact vectors after a turn may take; below).
@@ -1378,7 +1437,8 @@ fact vectors after a turn may take; below).
 meaning on words only until someone fixes it. `embedding_fallback_url` names a second endpoint that serves the *same*
 model, asked while the first cannot answer (no key, or paused after an error); `embedding_fallback_model` is that
 model's name there (blank: the first's), `embedding_fallback_key_env` the variable that holds its key (blank: the
-first's). Every other setting is the first endpoint's.
+first's, but OpenAI's key goes to OpenAI only: a spare elsewhere needs its own). Every other setting is the first
+endpoint's.
 
 ```yaml
     embedding_fallback_url: https://openrouter.ai/api/v1
@@ -1401,7 +1461,8 @@ spare's provider instead (OpenRouter passes them on to OpenAI).
 **A reserve model with vectors of its own** (0.47.0). A spare must serve the same model; when both endpoints of that
 model are out (one provider's outage, or one balance behind both), a third level can be another model altogether.
 `embedding_reserve_url` names it, `embedding_reserve_model` its name (blank: `text-embedding-3-small`),
-`embedding_reserve_key_env` the variable that holds its key (blank: `OPENAI_API_KEY`):
+`embedding_reserve_key_env` the variable that holds its key (blank: `OPENAI_API_KEY` for OpenAI's own address, none for
+another):
 
 ```yaml
     embedding_url: https://generativelanguage.googleapis.com/v1beta/openai
@@ -1540,18 +1601,41 @@ it — unless an index or trigger of the old deployment uses the column: drop th
   even when the words fill the limit (0.14.4), it shows those of the 3 facts closest in meaning that are closer than
   the best fact the words found by more than 0.06 of cosine, stand at least 1 standard deviation above the store's
   mean for the query, and mention whoever the query names (the name check recall uses): words can fill the list
-  while the fact asked for is the store's closest in meaning.
+  while the fact asked for is the store's closest in meaning. With `embedding_floor_admits` on and a floor set, a full
+  list asks for no 0.06: at or above the floor and closer than the best of the words is enough, as a model whose
+  similarities sit in a narrow band never leaves that much room. Up to 3 facts come after the words' and none of those
+  is dropped; a floor under the band of unrelated facts lets one of them in here too.
   Measured on a family store (58 facts): questions sharing no word with their fact but a name, 13 → 18 of 27; no
   word at all, 3 → 6 of 12; questions that must find nothing still got a fact by meaning in 1 of 30. Taking the 3
   closest by rank alone found as many but answered 20 of those 30 with one. Recall before a turn does not do this.
+- **A question inside a long message** (`embedding_long_messages: on`, off by default). As one vector a message over 500
+  characters is a mix in which a question asked in passing is lost. With the setting on it is cut into sentences (at most
+  32 parts of up to 500 characters), all of them go in one request, and each is compared with the facts by itself. Up to
+  three facts that stand out for their sentence, `sqrt(2 ln N) + 0.5` standard deviations up, replace the usual list; the
+  words of the message and rerank are not asked. Any sentence can bring a fact, not only a question. A message up to 500 characters, a single sentence, fewer than 20 vectors
+  and `embedding_prefetch_facts: 0` go as without the setting; an endpoint that fails or gives no answer in
+  `embedding_timeout` leaves the words. The spare endpoint and the reserve model take the same request. More of the
+  message leaves the machine: up to its first 4,000 characters instead of 2,000; a secret anywhere in it keeps all of it.
+  Measured on made-up facts and questions (`tools/household.py`, English and Russian, each question in the middle of two
+  unrelated texts, 100 messages a cell, the bar set on other questions), off → on:
+
+  | model, facts in the store | question's fact found | stray facts a message | facts shown with no question in the text |
+  |---|---|---|---|
+  | `gemini-embedding-2`, 42 | 4 → 48 | 0.00 → 0.08 | 0.00 → 0.06 |
+  | `gemini-embedding-2`, 199 | 4 → 38 | 0.04 → 0.27 | 0.00 → 0.19 |
+  | `text-embedding-3-small`, 42 | 4 → 69 | 0.00 → 0.41 | 0.00 → 0.65 |
+  | `text-embedding-3-small`, 199 | 4 → 69 | 0.05 → 1.65 | 0.06 → 2.17 |
+
+  So with the default model it finds more and also brings stray facts, more of them in a larger store: hence off by
+  default. Half of such questions or more still find nothing with `gemini-embedding-2`; a question sent by itself does
+  better. A batch of 32 parts took 0.2–1.2 s at Google, OpenRouter and OpenAI.
 - Any failure — network, HTTP status, a timeout (`embedding_timeout` for the whole request before a turn; fact
   vectors after a turn share `embedding_catch_up_seconds` with every wait for the provider lock, as no reply waits
   for them, and count as above;
   either way the request, decoding included, runs on a thread of its own and the caller stops waiting then, however
   slowly the server sends — and the socket is shut down when the wait ends, so the thread's read ends with the
-  caller, not past it — with one interval kept honest: at the TLS wrap the raw socket is detached and the wrapped one not
-  yet published, so a cut reaches neither there and the handshake runs to its own socket timeout; the retained cancellation
-  then refuses the connection immediately (bounded, not interrupted mid-handshake); resolving the name has no socket yet, so
+  caller, not past it, the TLS handshake included; on Windows a read of a server that sends nothing at all ends at the
+  socket's own timeout, as a shutdown does not wake it there; resolving the name has no socket yet, so
   the OS resolver bounds that, not these timeouts),
   a malformed answer, an HTTP status that comes after the caller stopped waiting — falls
   back to words without a word to the user; the endpoint is then left alone for 60 s, doubling up to 15 min, with one
@@ -1569,19 +1653,21 @@ it — unless an index or trigger of the old deployment uses the column: drop th
 **What leaves the machine.** To the endpoint you name: the text of every fact (once, again when it changes) and of
 every message and `fact_store search` query that passes the checks above. Fact texts go out after a cron job's turn
 too while `cron_writes` is on: a job that may write also makes missing fact vectors. The key is read from the
-variable `embedding_key_env` names — `OPENAI_API_KEY` when it names none — through Hermes' profile secret scope:
+variable `embedding_key_env` names — `OPENAI_API_KEY` when it names none and the address is `https://api.openai.com`, no
+key otherwise — through Hermes' profile secret scope:
 in a gateway serving several profiles that is the served profile's own `.env`, never the launch profile's (0.50.2;
 the spare's and the reserve's keys alike, and a profile without the key gets "not set" and words only) — and sent
 as a Bearer token in the
-Authorization header to whatever `embedding_url` is configured, so point the URL only at a provider you mean to give
-that key to (a key with a space or a line break inside is refused, and errors are logged as categories, never with
+Authorization header to the `embedding_url` it was named for, so name a key only for a provider you mean to give
+it to (a key with a space or a line break inside is refused, and errors are logged as categories, never with
 the request in them).
 Not sent: a fact recall would not inject (instruction-like text, markup, an image — the same check recall makes), and
 a fact or a message that looks like it holds a secret — a credential word with its value, an environment assignment
 such as `OPENAI_API_KEY=…` (not a variable named for a file that holds a file name: `SSL_KEY_FILE=server.key`,
-`API_KEY_PATH=keys/prod.json`; 0.17.2), an Authorization header, the prefixes of common API keys and tokens (`sk-`, `ghp_`,
+`API_KEY_PATH=keys/prod.json`; 0.17.2), an Authorization header, the prefixes of common API keys and tokens (`sk-`, `ghp_`, `hf_`, `npm_`,
 `AKIA`, `ASIA`, `AIza`, `xox…-`, `glpat-`), a Telegram bot token, a JWT, a PEM private key, a long encoded blob; of a message, only the first 2,000
-characters are checked — and sent. That check is by pattern, so best effort: a secret in a shape
+characters are sent, and no more than its first 4,000 are checked (with `embedding_long_messages` on, up to 4,000 of a long
+one are sent and all of it is checked). That check is by pattern, so best effort: a secret in a shape
 it does not know goes out with the message. `forget` deletes the vector, but the provider has seen the text: what it
 keeps is up to its terms, and some free tiers may use what they receive to improve their models. The plugin cannot
 tell whether a vector belongs to the text it sent: an endpoint or aggregator that mixes up concurrent answers gives a
@@ -1696,9 +1782,7 @@ match), ``rerank_weight`` (0 = order-only, recommended; >0 = the min-max-normali
 the blend score; the window applies to order-only runs), ``rerank_timeout`` (3 s — additionally capped so that ``embedding_timeout + rerank_timeout`` stays under
 the 8 s the core gives a provider's prefetch: with ``embedding_timeout`` at its maximum 6 s the rerank
 timeout clamps to 1.5 s; when the wait ends the request's socket is shut down too, so a worker cannot read past
-its caller's deadline — except the TLS handshake, whose socket sits between the two publications and so runs to
-its socket timeout, the retained cut refusing the connection right after; resolving the name has no socket yet,
-the resolver bounds that) and ``rerank_scale`` —
+its caller's deadline, the TLS handshake included; resolving the name has no socket yet, the resolver bounds that) and ``rerank_scale`` —
 the endpoint's score scale, set explicitly: ``logit`` (raw llama-server logits; the default, no probing) or
 ``unit`` ([0,1], Cohere-style). Set ``unit`` for an endpoint whose scores are already in [0, 1]: on the
 default ``logit`` the sigmoid runs on scores that were normalised once already, the gaps shrink and the window
@@ -1782,7 +1866,7 @@ for commercial use. The plugin ships neither model.
   not emitted, and there is no extra switch for them.
 - The fact bridge (off until a pair is configured) sends a fact to the computer only after its owner approves that
   version in the DM, and receives facts into a file of its own that only the owner reads, in private chats; see [Fact
-  bridge](#fact-bridge-with-holographic-memory-0480) for who receives the text at each step.
+  bridge](#fact-bridge-with-holographic-memory-0490) for who receives the text at each step.
 - Each version keeps its source: platform, chat type, chat / thread / session id, the author of the turn (id and
   display name) and, from 0.15.0, its origin (said / confirmed / inferred). Chat names are not kept. Each confirmation
   keeps its time, session id and the person's id, no text. `forget` deletes the source and the confirmations with
@@ -1866,8 +1950,7 @@ HERMES_AGENT_REPO=~/.hermes/hermes-agent PYTHONPATH=~/.hermes/hermes-agent pytho
 ```
 
 CI runs the suite on Linux, macOS and Windows against hermes-agent `main`, `ruff check .` with the rules in
-`pyproject.toml`, and `hermes plugins validate`, the check the plugin catalog runs at admission. 0.11.0: 612 tests pass without the core (2 skipped; the auto-extraction tests
-need it), 600 with snowballstemmer 2.2.0 (14 skipped: no Polish stemmer).
+`pyproject.toml`, and `hermes plugins validate`, the check the plugin catalog runs at admission. A pull request that changes only `README.md`, `CHANGELOG.md`, `docs/` or `diagram/` does not run the tests.
 
 The `RECALL_MARGIN` gate runs on recorded rows, never on a live model: `tools/provenance_probe.py --modes off
 --recall-margin <v>` per margin writes `results/provenance_*_m<v>_<emb>.jsonl`, and

@@ -27,7 +27,9 @@ def test_desktop_schema_matches_runtime_and_cli_defaults(_isolated_hermes_home):
         "embeddings": "off",
         "embedding_url": defaults.url,
         "embedding_model": defaults.model,
-        "embedding_key_env": defaults.key_env,
+        # blank, not the OPENAI_API_KEY it stands for at OpenAI's address: a form or the wizard that offers the name
+        # saves it for any other address too, and the key goes there (test_embedding_key_address.py)
+        "embedding_key_env": "",
         # 0.46.0: a spare endpoint of the same model; blank — none (spare_settings_from)
         "embedding_fallback_url": "",
         "embedding_fallback_model": "",
@@ -41,6 +43,7 @@ def test_desktop_schema_matches_runtime_and_cli_defaults(_isolated_hermes_home):
         "embedding_min_score": "" if defaults.min_score is None else str(defaults.min_score),
         "embedding_floor_admits": "on" if defaults.floor_admits else "off",
         "embedding_prefetch_facts": str(defaults.recall_facts),
+        "embedding_long_messages": "on" if defaults.long_messages else "off",
         "embedding_weight": str(defaults.weight),
         "embedding_space": defaults.space,
         "embedding_catch_up_seconds": "" if defaults.catch_up is None else str(defaults.catch_up),
